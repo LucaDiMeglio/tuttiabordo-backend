@@ -1,0 +1,41 @@
+services:
+  mysql:
+    image: mysql:8.4
+    container_name: tuttiabordo-mysql
+    restart: unless-stopped
+    environment:
+      MYSQL_DATABASE: ${DB_NAME:-tuttiabordo}
+      MYSQL_USER: ${DB_USERNAME:-tuttiabordo}
+      MYSQL_PASSWORD: ${DB_PASSWORD:-tuttiabordo_dev_pwd}
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-root_dev_pwd}
+    ports:
+      - "${DB_EXTERNAL_PORT:-3306}:3306"
+    volumes:
+      - mysql_data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-u", "root", "-p${MYSQL_ROOT_PASSWORD:-root_dev_pwd}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  backend:
+    build: .
+    container_name: tuttiabordo-backend
+    restart: unless-stopped
+    depends_on:
+      mysql:
+        condition: service_healthy
+    environment:
+      SPRING_PROFILES_ACTIVE: prod
+      PORT: 8080
+      DB_HOST: mysql
+      DB_PORT: 3306
+      DB_NAME: ${DB_NAME:-tuttiabordo}
+      DB_USERNAME: ${DB_USERNAME:-tuttiabordo}
+      DB_PASSWORD: ${DB_PASSWORD:-tuttiabordo_dev_pwd}
+      JWT_SECRET: ${JWT_SECRET:-cambia-questa-chiave-con-almeno-32-caratteri-sicuri}
+    ports:
+      - "${APP_PORT:-8080}:8080"
+
+volumes:
+  mysql_data:

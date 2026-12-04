@@ -1,0 +1,41 @@
+server:
+  port: ${PORT:8080}
+
+spring:
+  application:
+    name: tuttiabordo-backend
+  profiles:
+    active: ${SPRING_PROFILES_ACTIVE:dev}
+  jpa:
+    open-in-view: false
+    hibernate:
+      ddl-auto: validate
+    properties:
+      hibernate:
+        jdbc:
+          time_zone: UTC
+  flyway:
+    enabled: true
+    locations: classpath:db/migration
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info
+
+springdoc:
+  swagger-ui:
+    path: /swagger-ui.html
+
+tuttiabordo:
+  jwt:
+    # In produzione impostare sempre la variabile d'ambiente JWT_SECRET (almeno 32 byte)
+    secret: ${JWT_SECRET:tuttiabordo-dev-secret-key-change-in-production-unisa-2026}
+    expiration-millis: ${JWT_EXPIRATION_MILLIS:43200000} # 12 ore
+  tracking:
+    stale-vehicle-timeout-millis: ${STALE_VEHICLE_TIMEOUT_MILLIS:180000} # 3 minuti
+  seed:
+    enabled: true
+    demo-driver-username: ${DEMO_DRIVER_USERNAME:autista}
+    demo-driver-password: ${DEMO_DRIVER_PASSWORD:unisa}

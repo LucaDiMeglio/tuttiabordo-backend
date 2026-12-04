@@ -1,0 +1,27 @@
+server:
+  forward-headers-strategy: framework
+
+spring:
+  datasource:
+    url: ${DB_URL:jdbc:mysql://${DB_HOST:localhost}:${DB_PORT:3306}/${DB_NAME:tuttiabordo}?useUnicode=true&characterEncoding=UTF-8&serverTimezone=UTC&allowPublicKeyRetrieval=true&sslMode=${DB_SSL_MODE:PREFERRED}}
+    driver-class-name: com.mysql.cj.jdbc.Driver
+    username: ${DB_USERNAME:tuttiabordo}
+    password: ${DB_PASSWORD}
+    hikari:
+      maximum-pool-size: 10
+      minimum-idle: 2
+      connection-timeout: 20000
+  h2:
+    console:
+      enabled: false
+  jpa:
+    show-sql: false
+
+tuttiabordo:
+  jwt:
+    # Obbligatorio in produzione: fallisce all'avvio se JWT_SECRET non è configurato
+    secret: ${JWT_SECRET}
+
+logging:
+  level:
+    com.example.tuttiabordo.backend: INFO

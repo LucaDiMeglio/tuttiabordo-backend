@@ -1,0 +1,122 @@
+package com.example.tuttiabordo.backend;
+
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
+
+import com.fasterxml.jackson.databind.ObjectMapper;
+import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
+import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.http.HttpHeaders;
+import org.springframework.http.MediaType;
+import org.springframework.test.context.ActiveProfiles;
+import org.springframework.test.web.servlet.MockMvc;
+
+/**
+ * Test di integrazione sul ciclo di vita delle corse lato autista.
+ * Ogni test usa una corsa diversa per restare indipendente.
+ */
+@SpringBootTest
+@AutoConfigureMockMvc
+@ActiveProfiles("dev")
+class DriverTripApiTest {
+
+    private static final String POSITION_JSON =
+            "{\"latitude\":40.77,\"longitude\":14.79,\"bearing\":90}";
+
+    @Autowired
+    private MockMvc mvc;
+
+    @Autowired
+    private ObjectMapper mapper;
+
+    private String bearer(String username) throws Exception {
+        String body = mvc.perform(post("/api/v1/auth/login")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"username\":\"" + username + "\",\"password\":\"unisa\"}"))
+                .andExpect(status().isOk())
+                .andReturn().getResponse().getContentAsString();
+        return "Bearer " + mapper.readTree(body).get("token").asText();
+    }
+
+    @Test
+    void startPositionEndFlow() throws Exception {
+        String auth = bearer("autista");
+        String trip = "11A-0745";
+
+        mvc.perform(post("/api/v1/driver/trips/" + trip + "/start")
+                        .header(HttpHeaders.AUTHORIZATION, auth))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("ACTIVE"));
+
+        mvc.perform(put("/api/v1/driver/trips/" + trip + "/position")
+                        .header(HttpHeaders.AUTHORIZATION, auth)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(POSITION_JSON))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.tripId").value(trip));
+
+        mvc.perform(post("/api/v1/driver/trips/" + trip + "/end")
+                        .header(HttpHeaders.AUTHORIZATION, auth))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("COMPLETED"));
+    }
+
+    @Test
+    void startingCancelledTripReturns409() throws Exception {
+        String auth = bearer("autista");
+        String trip = "11R-0730";
+
+        mvc.perform(post("/api/v1/driver/trips/" + trip + "/cancel")
+                        .header(HttpHeaders.AUTHORIZATION, auth)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"reason\":\"Guasto tecnico\"}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("CANCELLED"));
+
+        mvc.perform(post("/api/v1/driver/trips/" + trip + "/start")
+                        .header(HttpHeaders.AUTHORIZATION, auth))
+                .andExpect(status().isConflict());
+    }
+
+    @Test
+    void secondDriverCannotTakeActiveTrip() throws Exception {
+        String trip = "23A-0715";
+
+        mvc.perform(post("/api/v1/driver/trips/" + trip + "/start")
+                        .header(HttpHeaders.AUTHORIZATION, bearer("autista")))
+                .andExpect(status().isOk());
+
+        mvc.perform(post("/api/v1/driver/trips/" + trip + "/start")
+                        .header(HttpHeaders.AUTHORIZATION, bearer("autista2")))
+                .andExpect(status().isConflict());
+    }
+
+    @Test
+    void unknownTripReturns404() throws Exception {
+        mvc.perform(post("/api/v1/driver/trips/NON-ESISTE/start")
+                        .header(HttpHeaders.AUTHORIZATION, bearer("autista")))
+                .andExpect(status().isNotFound());
+    }
+
+    @Test
+    void cancelWithoutReasonReturns400() throws Exception {
+        mvc.perform(post("/api/v1/driver/trips/83R-1230/cancel")
+                        .header(HttpHeaders.AUTHORIZATION, bearer("autista"))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"reason\":\"\"}"))
+                .andExpect(status().isBadRequest());
+    }
+
+    @Test
+    void invalidLatitudeReturns400() throws Exception {
+        mvc.perform(put("/api/v1/driver/trips/83A-0640/position")
+                        .header(HttpHeaders.AUTHORIZATION, bearer("autista"))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"latitude\":120,\"longitude\":14.79,\"bearing\":0}"))
+                .andExpect(status().isBadRequest());
+    }
+}
