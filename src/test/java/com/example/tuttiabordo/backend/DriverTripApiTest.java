@@ -119,4 +119,29 @@ class DriverTripApiTest {
                         .content("{\"latitude\":120,\"longitude\":14.79,\"bearing\":0}"))
                 .andExpect(status().isBadRequest());
     }
+
+    @Test
+    void detourAlertWithoutDelayReturns201AndKeepsActiveStatus() throws Exception {
+        String auth = bearer("autista");
+        String trip = "17A-0700";
+
+        mvc.perform(post("/api/v1/driver/trips/" + trip + "/start")
+                        .header(HttpHeaders.AUTHORIZATION, auth))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("ACTIVE"));
+
+        mvc.perform(post("/api/v1/driver/alerts")
+                        .header(HttpHeaders.AUTHORIZATION, auth)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"lineId\":\"17A\",\"tripId\":\"" + trip
+                                + "\",\"message\":\"Deviazione temporanea sul percorso\",\"delayMinutes\":0}"))
+                .andExpect(status().isCreated())
+                .andExpect(jsonPath("$.tripId").value(trip))
+                .andExpect(jsonPath("$.delayMinutes").value(0));
+
+        mvc.perform(post("/api/v1/driver/trips/" + trip + "/end")
+                        .header(HttpHeaders.AUTHORIZATION, auth))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("COMPLETED"));
+    }
 }

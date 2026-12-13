@@ -6,6 +6,7 @@ package com.example.tuttiabordo.backend.model;
 public enum TripEventType {
     STARTED,
     DELAYED,
+    SERVICE_ALERT,
     CANCELLED,
     CROWDING_UPDATED
 }

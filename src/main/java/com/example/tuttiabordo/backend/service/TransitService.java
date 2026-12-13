@@ -398,14 +398,14 @@ public class TransitService {
 
         List<ScheduledTripDto> updatedTrips = new ArrayList<>();
         List<TripEventDto> emittedEvents = new ArrayList<>();
-        if (req.delayMinutes() > 0) {
-            // Avviso su corsa specifica oppure su tutte le corse in movimento della stessa linea
-            List<ScheduledTripEntity> targets = tripId != null
-                    ? List.of(requireTrip(tripId))
-                    : tripRepository.findByLineIdOrderByDepartureMinuteAsc(req.lineId()).stream()
-                    .filter(t -> t.getStatus() == TripStatus.ACTIVE || t.getStatus() == TripStatus.DELAYED)
-                    .toList();
+        // Avviso su corsa specifica oppure su tutte le corse in movimento della stessa linea
+        List<ScheduledTripEntity> targets = tripId != null
+                ? List.of(requireTrip(tripId))
+                : tripRepository.findByLineIdOrderByDepartureMinuteAsc(req.lineId()).stream()
+                .filter(t -> t.getStatus() == TripStatus.ACTIVE || t.getStatus() == TripStatus.DELAYED)
+                .toList();
 
+        if (req.delayMinutes() > 0) {
             for (ScheduledTripEntity target : targets) {
                 if (target.getStatus() == TripStatus.CANCELLED || target.getStatus() == TripStatus.COMPLETED) {
                     continue;
@@ -421,6 +421,21 @@ public class TransitService {
                         target.getLineId(),
                         req.message().trim(),
                         req.delayMinutes(),
+                        now));
+            }
+        } else {
+            // Avviso di servizio senza ritardo (es. deviazione temporanea sul percorso):
+            // emette TRIP_EVENT(SERVICE_ALERT) per chi segue la corsa senza cambiarne lo stato.
+            for (ScheduledTripEntity target : targets) {
+                if (target.getStatus() == TripStatus.CANCELLED || target.getStatus() == TripStatus.COMPLETED) {
+                    continue;
+                }
+                emittedEvents.add(new TripEventDto(
+                        TripEventType.SERVICE_ALERT,
+                        target.getId(),
+                        target.getLineId(),
+                        req.message().trim(),
+                        0,
                         now));
             }
         }
