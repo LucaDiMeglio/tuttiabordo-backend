@@ -48,9 +48,12 @@ import org.springframework.transaction.support.TransactionSynchronizationManager
 
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 
 /**
@@ -126,9 +129,15 @@ public class TransitService {
                 .map(line -> toLineDto(line, stopsByLine.getOrDefault(line.getId(), Collections.emptyList())))
                 .toList();
 
-        List<ScheduledTripDto> trips = tripRepository.findAllByOrderByDepartureMinuteAscLineIdAsc().stream()
-                .map(this::toTripDto)
-                .toList();
+        List<ScheduledTripEntity> tripEntities = tripRepository.findAllByOrderByDepartureMinuteAscLineIdAsc();
+        Set<String> completedTripIds = new HashSet<>();
+        List<ScheduledTripDto> trips = new ArrayList<>(tripEntities.size());
+        for (ScheduledTripEntity tripEntity : tripEntities) {
+            if (tripEntity.getStatus() == TripStatus.COMPLETED) {
+                completedTripIds.add(tripEntity.getId());
+            }
+            trips.add(toTripDto(tripEntity));
+        }
 
         List<VehiclePositionDto> vehicles = vehicleRepository.findAll().stream()
                 .map(this::toVehicleDto)
@@ -136,6 +145,7 @@ public class TransitService {
 
         List<ServiceAlertDto> alerts = alertRepository
                 .findByExpiresAtMillisGreaterThanOrderByCreatedAtMillisDesc(now).stream()
+                .filter(alert -> alert.getTripId() == null || !completedTripIds.contains(alert.getTripId()))
                 .map(this::toAlertDto)
                 .toList();
 
@@ -153,8 +163,15 @@ public class TransitService {
 
     @Transactional(readOnly = true)
     public List<ServiceAlertDto> getActiveAlerts() {
+        Set<String> completedTripIds = new HashSet<>();
+        for (ScheduledTripEntity trip : tripRepository.findAll()) {
+            if (trip.getStatus() == TripStatus.COMPLETED) {
+                completedTripIds.add(trip.getId());
+            }
+        }
         return alertRepository.findByExpiresAtMillisGreaterThanOrderByCreatedAtMillisDesc(System.currentTimeMillis())
                 .stream()
+                .filter(alert -> alert.getTripId() == null || !completedTripIds.contains(alert.getTripId()))
                 .map(this::toAlertDto)
                 .toList();
     }
@@ -259,7 +276,11 @@ public class TransitService {
     @Transactional
     public ScheduledTripDto endTrip(String tripId, String driverId) {
         ScheduledTripEntity trip = requireTrip(tripId);
-        if (trip.getStatus() == TripStatus.COMPLETED || trip.getStatus() == TripStatus.CANCELLED) {
+        if (trip.getStatus() == TripStatus.COMPLETED) {
+            alertRepository.deleteByTripId(tripId);
+            return toTripDto(trip);
+        }
+        if (trip.getStatus() == TripStatus.CANCELLED) {
             return toTripDto(trip);
         }
         assertDriverOwnership(trip, driverId);
@@ -270,6 +291,9 @@ public class TransitService {
         trip.setActiveDriverId(null);
         trip.setUpdatedAtMillis(System.currentTimeMillis());
         tripRepository.save(trip);
+
+        // Rimuove tutti gli avvisi operativi della corsa conclusa (ritardi, traffico, deviazioni)
+        alertRepository.deleteByTripId(tripId);
 
         boolean removedVehicle = vehicleRepository.existsById(tripId);
         if (removedVehicle) {
@@ -386,11 +410,21 @@ public class TransitService {
         }
 
         long now = System.currentTimeMillis();
+        String trimmedMessage = req.message().trim();
+        if (tripId != null && req.delayMinutes() == 0) {
+            Optional<ServiceAlertEntity> existing = alertRepository
+                    .findFirstByTripIdAndDelayMinutesAndMessageIgnoreCaseAndExpiresAtMillisGreaterThanOrderByCreatedAtMillisDesc(
+                            tripId, 0, trimmedMessage, now);
+            if (existing.isPresent()) {
+                return toAlertDto(existing.get());
+            }
+        }
+
         ServiceAlertEntity alert = new ServiceAlertEntity(
                 "alert-" + UUID.randomUUID().toString().substring(0, 12),
                 req.lineId(),
                 tripId,
-                req.message().trim(),
+                trimmedMessage,
                 req.delayMinutes(),
                 now,
                 now + ALERT_VALIDITY_MILLIS);

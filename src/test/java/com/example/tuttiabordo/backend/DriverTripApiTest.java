@@ -1,5 +1,6 @@
 package com.example.tuttiabordo.backend;
 
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
@@ -121,7 +122,7 @@ class DriverTripApiTest {
     }
 
     @Test
-    void detourAlertWithoutDelayReturns201AndKeepsActiveStatus() throws Exception {
+    void detourAlertWithoutDelayIsDeduplicatedAndClearedOnEndTrip() throws Exception {
         String auth = bearer("autista");
         String trip = "17A-0700";
 
@@ -130,18 +131,44 @@ class DriverTripApiTest {
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.status").value("ACTIVE"));
 
-        mvc.perform(post("/api/v1/driver/alerts")
+        String firstResponse = mvc.perform(post("/api/v1/driver/alerts")
                         .header(HttpHeaders.AUTHORIZATION, auth)
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("{\"lineId\":\"17A\",\"tripId\":\"" + trip
                                 + "\",\"message\":\"Deviazione temporanea sul percorso\",\"delayMinutes\":0}"))
                 .andExpect(status().isCreated())
                 .andExpect(jsonPath("$.tripId").value(trip))
-                .andExpect(jsonPath("$.delayMinutes").value(0));
+                .andExpect(jsonPath("$.delayMinutes").value(0))
+                .andReturn()
+                .getResponse()
+                .getContentAsString();
+        String firstAlertId = mapper.readTree(firstResponse).get("id").asText();
+
+        // Seconda segnalazione identica sulla stessa corsa: restituisce lo stesso avviso senza duplicati
+        mvc.perform(post("/api/v1/driver/alerts")
+                        .header(HttpHeaders.AUTHORIZATION, auth)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"lineId\":\"17A\",\"tripId\":\"" + trip
+                                + "\",\"message\":\"Deviazione temporanea sul percorso\",\"delayMinutes\":0}"))
+                .andExpect(status().isCreated())
+                .andExpect(jsonPath("$.id").value(firstAlertId));
+
+        // Aggiunge anche un avviso di ritardo per verificare la pulizia completa a fine corsa
+        mvc.perform(post("/api/v1/driver/alerts")
+                        .header(HttpHeaders.AUTHORIZATION, auth)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"lineId\":\"17A\",\"tripId\":\"" + trip
+                                + "\",\"message\":\"Ritardo accumulato (+20 min)\",\"delayMinutes\":20}"))
+                .andExpect(status().isCreated());
 
         mvc.perform(post("/api/v1/driver/trips/" + trip + "/end")
                         .header(HttpHeaders.AUTHORIZATION, auth))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.status").value("COMPLETED"));
+
+        // Dopo la fine della corsa non devono rimanere avvisi attivi legati a questo tripId
+        mvc.perform(get("/api/v1/transit/alerts"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$[?(@.tripId == '" + trip + "')]").isEmpty());
     }
 }
