@@ -9,6 +9,20 @@ import org.springframework.web.bind.annotation.RestControllerAdvice;
 
 import java.util.stream.Collectors;
 
+/**
+ * Gestore centralizzato delle eccezioni REST: intercetta gli errori applicativi e di validazione
+ * e li serializza in un formato JSON uniforme ({@link ApiErrorResponse}), evitando di esporre
+ * stack trace interni ai client.
+ * <p>
+ * Mappa gli stati HTTP in modo semantico:
+ * <ul>
+ *     <li>{@code 401 Unauthorized}: credenziali non valide ({@link InvalidCredentialsException})</li>
+ *     <li>{@code 404 Not Found}: corsa o linea inesistente ({@link ResourceNotFoundException})</li>
+ *     <li>{@code 409 Conflict}: transizione di stato vietata o corsa già guidata da altro autista
+ *         ({@link TripStateConflictException})</li>
+ *     <li>{@code 400 Bad Request}: errori di validazione Bean Validation o precondizioni violate</li>
+ * </ul>
+ */
 @RestControllerAdvice
 public class GlobalExceptionHandler {
 
@@ -32,6 +46,7 @@ public class GlobalExceptionHandler {
         return build(HttpStatus.BAD_REQUEST, ex.getMessage());
     }
 
+    /** Aggrega tutti gli errori dei campi annotati con {@code @Valid} in un unico messaggio leggibile. */
     @ExceptionHandler(MethodArgumentNotValidException.class)
     public ResponseEntity<ApiErrorResponse> handleValidation(MethodArgumentNotValidException ex) {
         String msg = ex.getBindingResult().getFieldErrors().stream()

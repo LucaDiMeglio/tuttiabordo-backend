@@ -11,7 +11,8 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 /**
- * Servizio di autenticazione autisti con verifica BCrypt ed emissione JWT.
+ * Servizio di autenticazione riservato agli autisti: verifica esistenza, stato attivo
+ * e password BCrypt su database, quindi delega a {@link JwtService} l'emissione del JWT.
  */
 @Service
 public class AuthService {
@@ -28,13 +29,21 @@ public class AuthService {
         this.jwtService = jwtService;
     }
 
+    /**
+     * Autentica un autista e genera un token Bearer valido per gli endpoint {@code /api/v1/driver/**}.
+     * <p>
+     * Sicurezza: utente inesistente, disabilitato o password errata producono lo stesso errore
+     * generico ({@link InvalidCredentialsException} → HTTP 401) per prevenire user enumeration.
+     */
     @Transactional(readOnly = true)
     public LoginResponse loginDriver(LoginRequest request) {
         String normalizedUsername = request.username().trim();
+        // Ricerca case-insensitive filtrando gli account eventualmente disattivati (active = false)
         DriverEntity driver = driverRepository.findByUsernameIgnoreCase(normalizedUsername)
                 .filter(DriverEntity::isActive)
                 .orElseThrow(() -> new InvalidCredentialsException("Credenziali autista non valide"));
 
+        // Confronto in tempo costante dell'hash BCrypt (con salt incorporato)
         if (!passwordEncoder.matches(request.password(), driver.getPasswordHash())) {
             throw new InvalidCredentialsException("Credenziali autista non valide");
         }

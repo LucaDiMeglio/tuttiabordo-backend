@@ -14,9 +14,12 @@ import java.util.concurrent.CopyOnWriteArrayList;
 /**
  * Registro thread-safe dei client Passeggero connessi via Server-Sent Events (SSE).
  * <p>
- * Trasmette in tempo reale gli eventi operativi (posizioni GPS, cambio stato corse,
- * avvisi di servizio, affollamento) e invia un heartbeat periodico ogni 15 secondi per
- * mantenere vive le connessioni dietro proxy e reti mobili.
+ * Concorrenza: utilizza {@link CopyOnWriteArrayList} perché le letture (iterazioni di broadcast
+ * ad ogni aggiornamento GPS/corsa) sono molto più frequenti di aggiunte e rimozioni di client,
+ * evitando {@code ConcurrentModificationException} anche se un client si disconnette durante un invio.
+ * <p>
+ * Resilienza cloud: un heartbeat periodico ogni 15 secondi impedisce al load balancer di Azure
+ * (idle timeout ~230s) e ai NAT degli operatori mobili di chiudere silenziosamente lo stream TCP.
  */
 @Component
 public class TransitEventBroadcaster {
@@ -36,18 +39,22 @@ public class TransitEventBroadcaster {
     private final CopyOnWriteArrayList<SseEmitter> emitters = new CopyOnWriteArrayList<>();
 
     /**
-     * Registra un nuovo client SSE con timeout illimitato lato server (gestito da heartbeat).
+     * Registra un nuovo client SSE con timeout illimitato lato server ({@code 0L}),
+     * delegando il rilevamento delle disconnessioni ai callback di Tomcat e all'heartbeat.
      */
     public SseEmitter register() {
         SseEmitter emitter = new SseEmitter(0L);
         emitters.add(emitter);
 
+        // Garantisce la rimozione dell'emitter dal registro in qualsiasi scenario di chiusura
         Runnable cleanup = () -> emitters.remove(emitter);
         emitter.onCompletion(cleanup);
         emitter.onTimeout(cleanup);
         emitter.onError(ex -> cleanup.run());
 
         try {
+            // Evento immediato: forza il flush degli header HTTP attraverso il reverse proxy
+            // e conferma al client Android che lo stream è operativo
             emitter.send(SseEmitter.event()
                     .name(EVENT_CONNECTED)
                     .data(Map.of("serverTimeMillis", System.currentTimeMillis()), MediaType.APPLICATION_JSON));
@@ -59,6 +66,7 @@ public class TransitEventBroadcaster {
 
     /**
      * Invia un evento JSON tipizzato a tutti i passeggeri attualmente connessi.
+     * Eventuali emitter con socket chiuso vengono rimossi al volo senza interrompere l'invio agli altri.
      */
     public void broadcast(String eventName, Object payload) {
         if (emitters.isEmpty()) {
@@ -70,6 +78,7 @@ public class TransitEventBroadcaster {
                         .name(eventName)
                         .data(payload, MediaType.APPLICATION_JSON));
             } catch (IOException | IllegalStateException e) {
+                // Client disconnesso o emitter già completato: rimozione sicura grazie a CopyOnWriteArrayList
                 log.debug("Rimozione client SSE disconnesso durante evento {}: {}", eventName, e.getMessage());
                 emitters.remove(emitter);
             }
@@ -77,7 +86,8 @@ public class TransitEventBroadcaster {
     }
 
     /**
-     * Heartbeat periodico ogni 15 secondi per prevenire chiusure silenti da NAT/proxy mobili.
+     * Heartbeat periodico ogni 15 secondi: mantiene vive le connessioni dietro proxy/NAT mobili
+     * e funge da pulizia attiva dei client disconnessi in modo anomalo.
      */
     @Scheduled(fixedRate = 15_000L)
     public void sendHeartbeat() {

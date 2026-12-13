@@ -18,6 +18,7 @@ import com.example.tuttiabordo.backend.repository.CrowdingReportRepository;
 import com.example.tuttiabordo.backend.repository.DriverRepository;
 import com.example.tuttiabordo.backend.repository.ScheduledTripRepository;
 import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -29,17 +30,29 @@ import org.springframework.transaction.annotation.Transactional;
 
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 
 /**
- * Popola in modo idempotente il database all'avvio con il dataset universitario UNISA
- * (allineato 1:1 a {@code UnisaDatasetFactory} dell'app Android) e l'account autista iniziale.
+ * Popola in modo idempotente il database all'avvio ({@link ApplicationRunner}) con il dataset
+ * universitario UNISA (allineato 1:1 a {@code UnisaDatasetFactory} dell'app Android) e gli
+ * account autista iniziali.
+ * <p>
+ * Sicurezza sui riavvii: viene eseguito solo dopo le migrazioni Flyway e controlla l'esistenza
+ * dei record prima di inserire, così sui riavvii in produzione (MySQL Azure) non duplica dati
+ * né sovrascrive eventuali modifiche operative già salvate. Inoltre aggiorna in modo idempotente
+ * eventuali tracciati grezzi legacy (&lt; 50 punti) con i tracciati stradali reali OSRM.
  */
 @Component
 public class UnisaDataSeeder implements ApplicationRunner {
 
     private static final Logger log = LoggerFactory.getLogger(UnisaDataSeeder.class);
+    private static final int MIN_REAL_ROAD_PATH_POINTS = 50;
+
+    // Tracciati stradali reali (OSRM/OpenStreetMap, tolleranza 5 m) in formato Google Encoded Polyline
+    private static final Map<String, String> REAL_ROAD_POLYLINES = buildRoadPolylines();
 
     private final AppProperties properties;
     private final DriverRepository driverRepository;
@@ -71,13 +84,28 @@ public class UnisaDataSeeder implements ApplicationRunner {
         this.objectMapper = objectMapper;
     }
 
+    private static Map<String, String> buildRoadPolylines() {
+        Map<String, String> map = new LinkedHashMap<>();
+        map.put("11A", "ebgwFszcyATs@Ei@qCqAw@y@[m@DWo@w@a@h@?Pj@z@~A`A}CpOoF}BuSwYv@uBAY{CS_Df@a@SOs@sA_@gJmFYJy@vBi@DMf@cD?kDc@yGwBiAHsEjBgBPsDEw@SwBgByCS_@pEoG_A{DxBcAdDc@b@mFNuB_@}ICHVtAb@hBlB}@Tb@nARhDkBzKjB{KSiDc@oA|@UiBmBuAc@IWwA@sFhBuFbFgDbBg@e@G}BWo@oAq@{FnCa@?eCcBaDi@{FeCkAnAcAPcCWeDb@u@b@c@xAoClBkAlEJdCiB|BgByB}DaA{CaBaCoBoAKmAh@o@pARhDWhDwCvFi@hBgAjGu@|AgDz@wBgCaF}Ba@sAgEa@iDdAq@`A]~CoGdIKd@j@nAETeBs@Ic@n@oCbAyAbAy@?U_FpCsCtEMb@Bn@|CtBRj@AlB[|@e@XkALy@W_ATyGbEGYvBaB?Y}@n@wCXwAl@mBc@_CmBg@KiFzCoAWcBgBoBcAaAGmFrAu@~A}ARkAsA}Bu@wAf@{DFGiCa@wAcGuAmBoB{B_@[F_Bc@}@kCuG{CcBoDAYo@EeMqI{BcA_Ds@oCgCLkIiCTmEOoD_AoEuCWgD@kN_@qCUBSl@iAd@}@K[|@eDdCqC`BuA^?|@kASiJQyCa@gi@wM_C[_CDs@a@Qq@]_@Am@j@eKk@{NLyBrBsCxGp@`D]e@sLLiAs@ByEsAa@iBd@sCfAwLvBmQ`ByG}CaB_B_B]}CcCW{@mAk@SgGhA_@n@Kt@XfCG\\y@`@eE`Fq@XNjA[fDa@?WYE_Ds@wBsInF_@t@W~BcAbAYkAaPjK]oAJG");
+        map.put("11R", "yozwFipgyAKF\\nA`PkKpDzLtHgIpAgLdAUnCuDr@O\\kA^MzFBvEc@`Aw@n@D~A~A|C`BaBxGwBlQgAvLe@rC`@hBrFtAp@vNaD\\yGq@sBrCMxBj@zNk@|IAbCJTr@XN|@~Ai@rBBjk@jNxC`@hJPjAR?}@tA_@fJeG?_@S?CZPF~CcATPLrAMzRrFlDnD~@lFLxI}@ZbHo@tFnFxBtLbIfArBZ~AzB^tCtAh@d@j@vB~Ab@ZGzB^lBnBbGtA`@vAFhCzDGvAg@|Bt@jArA|ASt@_BlFsA`AFnBbAbBfBnAVZE`EqCZCvCxBlBb@nB|@?qB~BS|@o@?XwB`BFXxGcE~@Ux@VjAMd@YZ}@@mBSk@}CuBCo@Lc@rCuE~EqC?TcAx@cAxAo@nCHb@dBr@DUk@oAJe@nGeI\\_Dp@aAhDeAfE`@`@rA`F|BvBfCfD{@t@}AfAkGh@iBvCwFViDSiDn@qAlAi@nAJ`CnBzC`B|D`AfBxBhB}BKeCjAmEnCmBb@yAt@c@dDc@bCVbAQjAoAzFdC`Dh@dCbB`@?zFoCnAp@Vn@F|Bf@d@fDcBtFcFrFiBvAAHVtAb@hBlB}@Tb@nARhDkBzKjB{KSiDc@oA|@UiBmBuAc@IW|IBtB^lFOb@c@bAeDbE}BdEn@jQ`EfGNjB|CbEhBxAbDdAhAvIxHdMtMfd@|M~EiT~AoDtBqGEi@qCqAq@q@a@u@DWg@u@i@f@j@lA~A`Am@pCfD`BZeA");
+        map.put("17A", "yefwFyvfyAaGjNaB`KoBU_Al@eG~\\QjBk@dBkBhKaC|DSBm@eAg@l@l@hA~A`A}CpOoF}BmSkYGKv@uBAY{CS_Df@a@SOs@sA_@gJmFYJy@vBi@DMf@cD?kDc@yGwBiAHsEjBgBPsDEw@SwBgByCS_@pEoG_A{DxBcAdDc@b@mFNuB_@}ICHVtAb@hBlB}@Tb@nARhDkBzKjB{KSiDc@oA|@UiBmBuAc@IW|IBtB^lFOb@c@bAeDbE}BvBVfKbCH}@s@O\\}CjBnAdEF~BYjEiBaAuFYUyFDkEr@{CPgBIeJwEmCcJyAoCoEwGy@mBi@}DVaAd@Qz@f@TpBYtB}ApCgDlEqD`D}BtAqDbAm[hBeGAqDaAqMaGsCa@iE@sOhEc_@pD{OnB}Bt@sLfGwD`Aii@fBuIYeJ_CaIqEcEwD_S}UwGeGoE_DwGcDuEaBmMcCmvAqPuD]kIOaJh@qJhBkl@vT_DQuCyA{@oAM_B|@mG^iAh@St@ZjA|C~NuJ]oAJG");
+        map.put("17R", "yozwFipgyAKF\\nA`PkKpDzLtHgIpAgL`AQrCyDj@MVvAWrKJjDlAnHZp@p@`@v@AhD_BrI?xDZlvArPvMfC`HjChKlGtGfGvUrXlEjD|HvDrGvApCRpOO|^qAzDaAlPeIxOkBz\\}CnDq@|G}BpCk@jE@lC^nM|FpDbAzCHl[qAzGwA`CuAjIaH|@Qr@DxBxAfBtCnAbGt@tL`A~AbADxBeBnB]zIb@rD}@lEYl@Rt@~DsEjB_EN_CKkCsByCS_@pEoG_A{DxBcAdDc@b@mFNuB_@}ICHVtAb@hBlB}@Tb@nARhDkBzKjB{KSiDc@oA|@UiBmBuAc@IW|IBtB^lFOb@c@jAkDrDsB|@BzUhFdBCjDV`BxCbEhBxAbDdAhAvIxHdMtMfd@|M~EiT~AoDtBqGEi@qCqAq@q@a@u@DWg@u@k@j@l@hA~A`Am@pCfD`BbC_IxDiPnEsWnRyd@aEuDS`@");
+        map.put("23A", "owtwFaccyAVwAq@m@iDaB_Ds@oCgCLkIiCTmEOoD_AoEuCWgD@kN_@qCUBSl@iAd@}@K[|@eDdCqC`BuA^?|@kASiJQyCa@gi@wM_C[_CDs@a@Qq@]_@Am@j@eKk@{NLyBrBsCxGp@`D]e@sLLiAs@ByEsAa@iBd@sCfAwLvBmQ`ByG}CaB_B_B]}CcCW{@mAk@SgGhA_@n@Kt@XfCG\\y@`@eE`Fq@XNjA[fDa@?WYE_Ds@wBsInF_@t@W~BcAbAYkAaPjK]oAJG");
+        map.put("23R", "yozwFipgyAKF\\nA`PkKpDzLtHgIpAgLdAUnCuDr@O\\kA^MzFBvEc@`Aw@n@D~A~A|C`BaBxGwBlQgAvLe@rC`@hBrFtAp@vNaD\\yGq@sBrCMxBj@zNk@|IBtCx@\\R`AzAm@rBBjk@jNxC`@hJPjAR?}@tA_@fJeG?_@S?CZPF~CcATPLrAMzRrFlDnD~@lFLxI}@ZbHo@tF`EzA~AjAWvA");
+        map.put("83A", "k}twFksjxA_DGg@{@lCcV@wAiA}CFsAj@qBb@}@v@s@vHmEdB{BhHNZiHbAqv@`@yNA_Lj@oTj@kIrAyIk@Wz@qCeK_AwEcA_FCMoA_B_FAy@OQyAr@aEt@}MdFy@mGwBwHuByNiEcRgFsHiCiIZiQeImC_BaBwLwHoFmEqOeK}FsEEr@}AhE|JvDv@iDqIkGEr@yDtLsEgCsNeGqLgHkDQkCq@yAJoDnBqF`A_LzCkBRqHu@}F{CG_JScAs@yAw@s@aD_AeDoBRgLwKu@@tGVd@l@LEn@vCn@e@bCnFvBf@Qp@J`B{@{EeCbAog@KgDHy@UkAa@cIZwo@ViIb@_@fBI`Bs@x@i@ZmAIcYUsBwAeFR}Et@mHRaIsBcMMyCLqIO{BgDsLaAyAc@uAsAwAw@{BGo@L_Ai@{@q@kEuDoQ~AeIF{ETaC~@wCfC_Ei@aJgAkIDaC_@MsAeFiCkHsFeJ}BmFmDjEDNm@r@}@xBsAdBo@vDCrA^}EfBsCB`Qh@dA~BRrBoBm@_B@_@~IuHaD{E_DcHgDsDkAmClDgBl@gJXiBhEqH`@SxBKNQ^wC\\QvFWhAb@ZUOiCp@yKBsQ~@gV?aB_AyHDqCbB_K|GoFzA_Cr@sB\\wCz@iOnBoMp@aAh@HhB|E~NuJ]oAJG");
+        map.put("83R", "yozwFipgyAKF\\nA_OtJyB{GSBw@pBoBnM{@hO]vCs@rB{A~B}GnFuAlHQhC@jDZbDAlA`@vAA|A}@hSCrQq@xKa@|As@\\wFV]P_@vCOPyBJa@RiEpHYhBm@fJ}DrB{@bBvC\\fDrDmDjEDNm@r@}@xBsAdBc@fBObD^}EfBsCB`QXx@d@TnNp@lDxIxDa@x@|GCtDe@jCcCtGU`CGzE_BdIxDvQf@lDRvDlAdCl@fChAd@`AxAfDrLNzBMbILfDrBbMS`I}AfQJRh@Jt@hCTrBHbY[lAy@h@aBr@wBP]v@IjC_@tt@x@pRo@fZwKu@@tGVd@l@LEn@vCn@e@bCnFvBjApFB~E~IfA|FzCpHt@bCYfKuCpFaAnDoBxAKjCp@jDPxOdJ~IlDhAaFrLnFzE~Av@iD|LlInFlEvLvH~A`BbMdEjEzClFdCxBMrDqC|EBfASxDoDxLoAh@Fb@`@MhMa@dACdFy@hIBfEh@hDBnEQr@XV\\s@fBIn@i@pBe@eCp]nAHrA_BIjFrCZ\\|AWrFuBIgE_AOtHjNi@`B\\sAxIk@jIk@nT@~Ka@xNcApv@o@dKc@fMFZnBpCvCfDdAvBh@fCPpE]lTS^a@Je\\eAS[hBmGm@_@}AE");
+        return Collections.unmodifiableMap(map);
+    }
+
     @Override
     @Transactional
     public void run(ApplicationArguments args) {
         if (!properties.getSeed().isEnabled()) {
             return;
         }
+        // Gli autisti vengono verificati singolarmente per username (idempotente ad ogni startup)
         seedDrivers();
+        // La rete UNISA viene caricata solo su database vergine (prima esecuzione dopo Flyway V1)
         if (stopRepository.count() == 0) {
             seedNetwork();
             seedTrips();
@@ -85,9 +113,50 @@ public class UnisaDataSeeder implements ApplicationRunner {
             log.info("Dataset UNISA caricato: {} fermate, {} linee, {} corse, {} report storici",
                     stopRepository.count(), lineRepository.count(),
                     tripRepository.count(), crowdingReportRepository.count());
+        } else {
+            upgradeCoarseRoadPaths();
         }
     }
 
+    /**
+     * Aggiorna in modo idempotente le sole linee ancora provviste della vecchia spezzata grezza
+     * (&lt; 50 punti) sostituendola con il tracciato stradale reale OSRM.
+     */
+    private void upgradeCoarseRoadPaths() {
+        int upgraded = 0;
+        for (BusLineEntity line : lineRepository.findAll()) {
+            String encoded = REAL_ROAD_POLYLINES.get(line.getId());
+            if (encoded == null) {
+                continue;
+            }
+            if (countStoredPoints(line.getRoadPathJson()) < MIN_REAL_ROAD_PATH_POINTS) {
+                try {
+                    line.setRoadPathJson(objectMapper.writeValueAsString(PolylineDecoder.decode(encoded)));
+                    lineRepository.save(line);
+                    upgraded++;
+                } catch (JsonProcessingException e) {
+                    throw new IllegalStateException("Errore serializzazione tracciato reale " + line.getId(), e);
+                }
+            }
+        }
+        if (upgraded > 0) {
+            log.info("Aggiornati {} tracciati stradali legacy con geometrie reali OSRM", upgraded);
+        }
+    }
+
+    private int countStoredPoints(String roadPathJson) {
+        if (roadPathJson == null || roadPathJson.isBlank()) {
+            return 0;
+        }
+        try {
+            List<GeoPointDto> pts = objectMapper.readValue(roadPathJson, new TypeReference<>() {});
+            return pts == null ? 0 : pts.size();
+        } catch (JsonProcessingException e) {
+            return 0;
+        }
+    }
+
+    /** Crea i due account autista dimostrativi con password cifrata in BCrypt se non ancora presenti. */
     private void seedDrivers() {
         String demoUser = properties.getSeed().getDemoDriverUsername();
         String demoPass = properties.getSeed().getDemoDriverPassword();
@@ -100,6 +169,7 @@ public class UnisaDataSeeder implements ApplicationRunner {
                     true,
                     System.currentTimeMillis()));
         }
+        // Secondo account utile per testare il conflitto di ownership (HTTP 409) tra due autisti
         if (driverRepository.findByUsernameIgnoreCase("autista2").isEmpty()) {
             driverRepository.save(new DriverEntity(
                     "driver-2",
@@ -112,7 +182,7 @@ public class UnisaDataSeeder implements ApplicationRunner {
     }
 
     private void seedNetwork() {
-        BusStopEntity saConc = stop("SA_CONC", "Salerno - P.zza della Concordia", 40.6741, 14.7632);
+        BusStopEntity saConc = stop("SA_CONC", "Salerno - P.zza della Concordia", 40.6738, 14.7705);
         BusStopEntity saFs = stop("SA_FS", "Salerno - Stazione FS", 40.6757, 14.7726);
         BusStopEntity saTorr = stop("SA_TORR", "Salerno - Torrione", 40.6693, 14.7853);
         BusStopEntity saFrat = stop("SA_FRAT", "Salerno - Fratte", 40.6968, 14.7706);
@@ -138,18 +208,7 @@ public class UnisaDataSeeder implements ApplicationRunner {
                 "Salerno → Fisciano (via Baronissi)", "Fisciano → Salerno (via Baronissi)",
                 "#1565C0", 22,
                 List.of(saConc, saFs, saFrat, pelCop, barCen, unisaBar, fisLan, unisaFis),
-                List.of(0, 4, 12, 18, 26, 29, 34, 38),
-                List.of(
-                        pt(saConc), p(40.6746, 14.7662), p(40.6752, 14.7695),
-                        pt(saFs), p(40.6778, 14.7734), p(40.6815, 14.7731),
-                        p(40.6860, 14.7720), p(40.6914, 14.7712), pt(saFrat),
-                        p(40.7016, 14.7709), p(40.7068, 14.7714), p(40.7109, 14.7718),
-                        pt(pelCop), p(40.7204, 14.7712), p(40.7265, 14.7703),
-                        p(40.7330, 14.7694), p(40.7392, 14.7692), p(40.7434, 14.7698),
-                        pt(barCen), p(40.7488, 14.7729),
-                        pt(unisaBar), p(40.7540, 14.7774), p(40.7582, 14.7798),
-                        pt(fisLan), p(40.7661, 14.7842), p(40.7700, 14.7870),
-                        p(40.7721, 14.7885), pt(unisaFis)));
+                List.of(0, 4, 12, 18, 26, 29, 34, 38));
 
         // Linea 17
         saveBidirectionalLine(
@@ -157,15 +216,7 @@ public class UnisaDataSeeder implements ApplicationRunner {
                 "Salerno → Fisciano (diretta)", "Fisciano → Salerno (diretta)",
                 "#D32F2F", 38,
                 List.of(saTorr, saFs, saFrat, unisaFis),
-                List.of(0, 5, 11, 24),
-                List.of(
-                        pt(saTorr), p(40.6708, 14.7815), p(40.6729, 14.7774),
-                        p(40.6746, 14.7745), pt(saFs), p(40.6782, 14.7736),
-                        p(40.6836, 14.7748), p(40.6898, 14.7732), pt(saFrat),
-                        p(40.7024, 14.7740), p(40.7105, 14.7768), p(40.7195, 14.7782),
-                        p(40.7296, 14.7791), p(40.7398, 14.7799), p(40.7492, 14.7812),
-                        p(40.7575, 14.7830), p(40.7642, 14.7856), p(40.7695, 14.7884),
-                        pt(unisaFis)));
+                List.of(0, 5, 11, 24));
 
         // Linea 23
         saveBidirectionalLine(
@@ -173,12 +224,7 @@ public class UnisaDataSeeder implements ApplicationRunner {
                 "Baronissi → Fisciano", "Fisciano → Baronissi",
                 "#2E7D32", 25,
                 List.of(barFs, barCen, unisaBar, fisLan, unisaFis),
-                List.of(0, 3, 7, 12, 17),
-                List.of(
-                        pt(barFs), p(40.7449, 14.7684), pt(barCen),
-                        p(40.7488, 14.7729), pt(unisaBar), p(40.7540, 14.7774),
-                        p(40.7582, 14.7798), pt(fisLan), p(40.7661, 14.7842),
-                        p(40.7700, 14.7870), pt(unisaFis)));
+                List.of(0, 3, 7, 12, 17));
 
         // Linea 83
         saveBidirectionalLine(
@@ -186,35 +232,26 @@ public class UnisaDataSeeder implements ApplicationRunner {
                 "Nocera → Fisciano", "Fisciano → Nocera",
                 "#7B1FA2", 32,
                 List.of(nocInf, nocSup, rocFs, csgCen, mssFs, unisaFis),
-                List.of(0, 6, 13, 19, 27, 34),
-                List.of(
-                        pt(nocInf), p(40.7440, 14.6512), p(40.7430, 14.6620),
-                        pt(nocSup), p(40.7465, 14.6795), p(40.7534, 14.6865),
-                        pt(rocFs), p(40.7678, 14.6948), p(40.7745, 14.6968),
-                        pt(csgCen), p(40.7830, 14.7115), p(40.7852, 14.7250),
-                        p(40.7865, 14.7405), pt(mssFs), p(40.7848, 14.7645),
-                        p(40.7812, 14.7735), p(40.7772, 14.7820), p(40.7748, 14.7865),
-                        pt(unisaFis)));
+                List.of(0, 6, 13, 19, 27, 34));
     }
 
     private void saveBidirectionalLine(String outboundId, String returnId, String code,
                                        String outboundName, String returnName,
                                        String colorHex, double speedKmh,
-                                       List<BusStopEntity> stops, List<Integer> offsets,
-                                       List<GeoPointDto> path) {
-        saveLine(outboundId, code, outboundName, colorHex, speedKmh, stops, offsets, path);
+                                       List<BusStopEntity> stops, List<Integer> offsets) {
+        saveLine(outboundId, code, outboundName, colorHex, speedKmh, stops, offsets,
+                PolylineDecoder.decode(REAL_ROAD_POLYLINES.get(outboundId)));
 
         List<BusStopEntity> revStops = new ArrayList<>(stops);
         Collections.reverse(revStops);
-        List<GeoPointDto> revPath = new ArrayList<>(path);
-        Collections.reverse(revPath);
 
         int total = offsets.get(offsets.size() - 1);
         List<Integer> revOffsets = new ArrayList<>(offsets.size());
         for (int i = offsets.size() - 1; i >= 0; i--) {
             revOffsets.add(total - offsets.get(i));
         }
-        saveLine(returnId, code, returnName, colorHex, speedKmh, revStops, revOffsets, revPath);
+        saveLine(returnId, code, returnName, colorHex, speedKmh, revStops, revOffsets,
+                PolylineDecoder.decode(REAL_ROAD_POLYLINES.get(returnId)));
     }
 
     private void saveLine(String id, String code, String name, String colorHex, double speedKmh,
@@ -286,14 +323,6 @@ public class UnisaDataSeeder implements ApplicationRunner {
 
     private static BusStopEntity stop(String id, String name, double lat, double lng) {
         return new BusStopEntity(id, name, lat, lng);
-    }
-
-    private static GeoPointDto pt(BusStopEntity stop) {
-        return new GeoPointDto(stop.getLatitude(), stop.getLongitude());
-    }
-
-    private static GeoPointDto p(double lat, double lng) {
-        return new GeoPointDto(lat, lng);
     }
 
     private static void addTrips(List<ScheduledTripEntity> out, String lineId, String first,

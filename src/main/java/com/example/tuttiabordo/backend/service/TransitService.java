@@ -54,8 +54,15 @@ import java.util.Map;
 import java.util.UUID;
 
 /**
- * Servizio applicativo centrale per la gestione transazionale delle corse, posizioni GPS,
- * avvisi di servizio e report affollamento, con broadcast SSE dopo commit su database.
+ * Servizio applicativo centrale che coordina persistenza transazionale e push real-time SSE.
+ * <p>
+ * Principi progettuali:
+ * <ul>
+ *     <li>Ogni mutazione valida le transizioni di stato della corsa ({@code SCHEDULED → ACTIVE/DELAYED → COMPLETED}
+ *         oppure {@code CANCELLED}) e verifica l'ownership dell'autista tramite {@link #assertDriverOwnership}.</li>
+ *     <li>Gli eventi SSE vengono inviati tramite {@link #broadcastAfterCommit} solo dopo il commit effettivo
+ *         su database, evitando che i passeggeri ricevano notifiche di operazioni poi andate in rollback.</li>
+ * </ul>
  */
 @Service
 public class TransitService {
@@ -97,6 +104,11 @@ public class TransitService {
         this.properties = properties;
     }
 
+    /**
+     * Assembla in un'unica transazione di sola lettura lo snapshot completo richiesto dal client
+     * Android all'avvio o dopo una riconnessione SSE, riducendo a una sola chiamata HTTP
+     * l'inizializzazione della cache locale.
+     */
     @Transactional(readOnly = true)
     public TransitBootstrapDto getBootstrap() {
         long now = System.currentTimeMillis();
@@ -104,6 +116,7 @@ public class TransitService {
                 .map(this::toStopDto)
                 .toList();
 
+        // Carica tutte le associazioni linea-fermata in una sola query per evitare N+1 sul DB
         Map<String, List<BusLineStopEntity>> stopsByLine = new LinkedHashMap<>();
         for (BusLineStopEntity rel : lineStopRepository.findAllByOrderByIdLineIdAscIdStopOrderAsc()) {
             stopsByLine.computeIfAbsent(rel.getLineId(), k -> new ArrayList<>()).add(rel);
@@ -153,6 +166,14 @@ public class TransitService {
                 .toList();
     }
 
+    /**
+     * Transizione {@code SCHEDULED/COMPLETED → ACTIVE} e presa in carico della corsa da parte di {@code driverId}.
+     * <p>
+     * Precondizioni: la corsa esiste, non è {@code CANCELLED} e non è già guidata da un altro autista
+     * (altrimenti solleva {@link TripStateConflictException} → HTTP 409).
+     * Postcondizione: salva stato {@code ACTIVE}, azzera eventuali ritardi/affollamento live residui
+     * e propaga via SSE {@code TRIP_UPDATED} + {@code TRIP_EVENT(STARTED)}.
+     */
     @Transactional
     public ScheduledTripDto startTrip(String tripId, String driverId) {
         ScheduledTripEntity trip = requireTrip(tripId);
@@ -184,6 +205,13 @@ public class TransitService {
         return tripDto;
     }
 
+    /**
+     * Registra un nuovo fix GPS per una corsa in svolgimento (upsert su {@code vehicle_positions}).
+     * <p>
+     * Resilienza: se il primo pacchetto GPS arriva prima che il comando {@code /start} venga elaborato
+     * e la corsa è ancora {@code SCHEDULED}, la promuove automaticamente ad {@code ACTIVE} assegnando
+     * l'ownership a {@code driverId}. Rifiuta invece aggiornamenti su corse {@code COMPLETED} o {@code CANCELLED}.
+     */
     @Transactional
     public VehiclePositionDto updateVehiclePosition(String tripId, UpdatePositionRequest req, String driverId) {
         ScheduledTripEntity trip = requireTrip(tripId);
@@ -195,6 +223,7 @@ public class TransitService {
         long now = req.timestampMillis() != null && req.timestampMillis() > 0
                 ? req.timestampMillis()
                 : System.currentTimeMillis();
+        // Normalizza sempre l'angolo di direzione nell'intervallo [0, 360)
         float bearing = Float.isNaN(req.bearing()) ? 0f : ((req.bearing() % 360f) + 360f) % 360f;
 
         boolean transitionedToActive = false;
@@ -220,6 +249,13 @@ public class TransitService {
         return positionDto;
     }
 
+    /**
+     * Conclude regolarmente una corsa ({@code ACTIVE/DELAYED → COMPLETED}), rilascia l'ownership
+     * dell'autista e rimuove il marker GPS da {@code vehicle_positions}.
+     * <p>
+     * Operazione idempotente: chiamate ripetute su una corsa già {@code COMPLETED} o {@code CANCELLED}
+     * restituiscono lo stato attuale senza sollevare errori (utile in caso di retry di rete).
+     */
     @Transactional
     public ScheduledTripDto endTrip(String tripId, String driverId) {
         ScheduledTripEntity trip = requireTrip(tripId);
@@ -248,6 +284,11 @@ public class TransitService {
         return dto;
     }
 
+    /**
+     * Cancella definitivamente una corsa ({@code → CANCELLED}) con motivazione obbligatoria,
+     * rimuove l'eventuale posizione live e crea automaticamente un {@link ServiceAlertEntity}
+     * valido 60 minuti, notificando i passeggeri su tutti i canali SSE coinvolti.
+     */
     @Transactional
     public ScheduledTripDto cancelTrip(String tripId, CancelTripRequest req, String driverId) {
         ScheduledTripEntity trip = requireTrip(tripId);
@@ -293,6 +334,10 @@ public class TransitService {
         return tripDto;
     }
 
+    /**
+     * Aggiorna il livello di affollamento in diretta segnalato dall'autista a bordo
+     * (solo su corse non terminate né cancellate) e notifica i passeggeri che seguono la corsa.
+     */
     @Transactional
     public ScheduledTripDto updateLiveCrowding(String tripId, UpdateCrowdingRequest req, String driverId) {
         ScheduledTripEntity trip = requireTrip(tripId);
@@ -320,6 +365,13 @@ public class TransitService {
         return tripDto;
     }
 
+    /**
+     * Pubblica un avviso di servizio valido 60 minuti per una linea o per una singola corsa.
+     * <p>
+     * Se {@code delayMinutes > 0}, propaga automaticamente lo stato {@code DELAYED} alla corsa
+     * indicata (o a tutte le corse attualmente {@code ACTIVE/DELAYED} della linea se {@code tripId}
+     * è assente) ed emette i corrispondenti eventi SSE {@code TRIP_UPDATED} e {@code TRIP_EVENT(DELAYED)}.
+     */
     @Transactional
     public ServiceAlertDto publishAlert(PublishAlertRequest req) {
         if (!lineRepository.existsById(req.lineId())) {
@@ -347,6 +399,7 @@ public class TransitService {
         List<ScheduledTripDto> updatedTrips = new ArrayList<>();
         List<TripEventDto> emittedEvents = new ArrayList<>();
         if (req.delayMinutes() > 0) {
+            // Avviso su corsa specifica oppure su tutte le corse in movimento della stessa linea
             List<ScheduledTripEntity> targets = tripId != null
                     ? List.of(requireTrip(tripId))
                     : tripRepository.findByLineIdOrderByDepartureMinuteAsc(req.lineId()).stream()
@@ -451,6 +504,10 @@ public class TransitService {
                 .orElseThrow(() -> new ResourceNotFoundException("Corsa non trovata: " + tripId));
     }
 
+    /**
+     * Impedisce che un secondo autista sovrascriva o prenda in carico una corsa attualmente
+     * guidata da un collega ({@code activeDriverId != driverId} su corsa {@code ACTIVE/DELAYED}).
+     */
     private void assertDriverOwnership(ScheduledTripEntity trip, String driverId) {
         if ((trip.getStatus() == TripStatus.ACTIVE || trip.getStatus() == TripStatus.DELAYED)
                 && trip.getActiveDriverId() != null
@@ -459,6 +516,10 @@ public class TransitService {
         }
     }
 
+    /**
+     * Differisce il broadcast SSE al callback {@code afterCommit()} della transazione JPA corrente:
+     * garantisce consistenza tra stato persistito su MySQL/H2 ed eventi visti dai passeggeri.
+     */
     private void broadcastAfterCommit(String eventName, Object payload) {
         if (TransactionSynchronizationManager.isSynchronizationActive()) {
             TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {

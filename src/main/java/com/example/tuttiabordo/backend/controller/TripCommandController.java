@@ -18,6 +18,9 @@ import org.springframework.web.bind.annotation.RestController;
 
 /**
  * Comandi sul ciclo di vita di una corsa (avvio, conclusione, cancellazione).
+ * Tutti gli endpoint richiedono un JWT valido con ruolo {@code DRIVER}; l'identità
+ * dell'autista viene estratta dal token via {@code @AuthenticationPrincipal} per far rispettare
+ * l'ownership esclusiva sulla corsa attiva.
  */
 @RestController
 @RequestMapping("/api/v1/driver/trips")
@@ -31,6 +34,7 @@ public class TripCommandController {
         this.transitService = transitService;
     }
 
+    /** Avvia la corsa e la assegna all'autista corrente (HTTP 409 se cancellata o guidata da un collega). */
     @PostMapping("/{tripId}/start")
     @Operation(summary = "Avvia la corsa indicata")
     public ScheduledTripDto start(@PathVariable String tripId,
@@ -38,6 +42,7 @@ public class TripCommandController {
         return transitService.startTrip(tripId, user.driverId());
     }
 
+    /** Conclude la corsa in modo idempotente, rimuovendo la posizione live dai passeggeri. */
     @PostMapping("/{tripId}/end")
     @Operation(summary = "Conclude la corsa indicata (idempotente)")
     public ScheduledTripDto end(@PathVariable String tripId,
@@ -45,6 +50,7 @@ public class TripCommandController {
         return transitService.endTrip(tripId, user.driverId());
     }
 
+    /** Cancella la corsa con motivazione obbligatoria e genera automaticamente un avviso di servizio. */
     @PostMapping("/{tripId}/cancel")
     @Operation(summary = "Cancella la corsa indicata con motivazione")
     public ScheduledTripDto cancel(@PathVariable String tripId,

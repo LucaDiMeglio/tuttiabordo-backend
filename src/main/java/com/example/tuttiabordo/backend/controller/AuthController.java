@@ -12,7 +12,8 @@ import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
 
 /**
- * Endpoint di autenticazione per il ruolo Autista.
+ * Endpoint pubblico di autenticazione per il ruolo Autista ({@code /api/v1/auth/**}).
+ * I passeggeri non passano da questo controller perché consultano le API di sola lettura senza login.
  */
 @RestController
 @RequestMapping("/api/v1/auth")
@@ -25,6 +26,7 @@ public class AuthController {
         this.authService = authService;
     }
 
+    /** Valida le credenziali tramite {@code @Valid} + BCrypt e restituisce il Bearer JWT (scadenza 12h). */
     @PostMapping("/login")
     @Operation(summary = "Autentica un autista e restituisce un token Bearer JWT")
     public LoginResponse login(@Valid @RequestBody LoginRequest request) {

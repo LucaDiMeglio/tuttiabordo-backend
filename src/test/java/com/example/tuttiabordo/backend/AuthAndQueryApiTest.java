@@ -64,4 +64,19 @@ class AuthAndQueryApiTest {
         mvc.perform(post("/api/v1/driver/trips/11A-0645/start"))
                 .andExpect(status().isUnauthorized());
     }
+
+    @Test
+    void actuatorHealthIsPublic() throws Exception {
+        mvc.perform(get("/actuator/health"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("UP"));
+    }
+
+    @Test
+    void malformedJsonReturns400Not401() throws Exception {
+        mvc.perform(post("/api/v1/auth/login")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{invalid-json"))
+                .andExpect(status().isBadRequest());
+    }
 }
