@@ -11,6 +11,8 @@ public interface ServiceAlertRepository extends JpaRepository<ServiceAlertEntity
 
     void deleteByTripId(String tripId);
 
+    void deleteByTripIdAndIdStartingWith(String tripId, String idPrefix);
+
     Optional<ServiceAlertEntity> findFirstByTripIdAndDelayMinutesAndMessageIgnoreCaseAndExpiresAtMillisGreaterThanOrderByCreatedAtMillisDesc(
             String tripId, int delayMinutes, String message, long nowMillis);
 }

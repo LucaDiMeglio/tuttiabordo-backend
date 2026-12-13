@@ -8,5 +8,6 @@ public enum TripEventType {
     DELAYED,
     SERVICE_ALERT,
     CANCELLED,
+    RESTORED,
     CROWDING_UPDATED
 }

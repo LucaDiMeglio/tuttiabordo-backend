@@ -171,4 +171,54 @@ class DriverTripApiTest {
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$[?(@.tripId == '" + trip + "')]").isEmpty());
     }
+
+    @Test
+    void cancelForTomorrowDoesNotAffectTodayAndRestoreClearsCancellation() throws Exception {
+        String auth = bearer("autista");
+        String trip = "17A-0800";
+        String tomorrow = java.time.LocalDate.now().plusDays(1).toString();
+
+        // Cancella solo per domani: oggi la corsa resta SCHEDULED e avviabile
+        mvc.perform(post("/api/v1/driver/trips/" + trip + "/cancel")
+                        .header(HttpHeaders.AUTHORIZATION, auth)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"reason\":\"Sciopero programmato\",\"serviceDate\":\"" + tomorrow + "\"}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("SCHEDULED"))
+                .andExpect(jsonPath("$.cancelledDates['" + tomorrow + "']").value("Sciopero programmato"));
+
+        // Ripristino per domani rimuove la data da cancelledDates
+        mvc.perform(post("/api/v1/driver/trips/" + trip + "/restore")
+                        .header(HttpHeaders.AUTHORIZATION, auth)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"serviceDate\":\"" + tomorrow + "\"}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("SCHEDULED"))
+                .andExpect(jsonPath("$.cancelledDates['" + tomorrow + "']").doesNotExist());
+
+        // Cancellazione per oggi e successivo ripristino per oggi
+        String todayTrip = "17A-0840";
+        String today = java.time.LocalDate.now().toString();
+        mvc.perform(post("/api/v1/driver/trips/" + todayTrip + "/cancel")
+                        .header(HttpHeaders.AUTHORIZATION, auth)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"reason\":\"Guasto improvviso\"}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("CANCELLED"))
+                .andExpect(jsonPath("$.cancelledDates['" + today + "']").value("Guasto improvviso"));
+
+        mvc.perform(post("/api/v1/driver/trips/" + todayTrip + "/restore")
+                        .header(HttpHeaders.AUTHORIZATION, auth)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"serviceDate\":\"" + today + "\"}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("SCHEDULED"))
+                .andExpect(jsonPath("$.cancellationReason").value(""))
+                .andExpect(jsonPath("$.cancelledDates['" + today + "']").doesNotExist());
+
+        // Dopo il ripristino non devono restare avvisi di cancellazione per todayTrip
+        mvc.perform(get("/api/v1/transit/alerts"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$[?(@.tripId == '" + todayTrip + "')]").isEmpty());
+    }
 }

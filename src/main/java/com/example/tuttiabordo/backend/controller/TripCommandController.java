@@ -2,6 +2,7 @@ package com.example.tuttiabordo.backend.controller;
 
 import com.example.tuttiabordo.backend.config.OpenApiConfig;
 import com.example.tuttiabordo.backend.dto.CancelTripRequest;
+import com.example.tuttiabordo.backend.dto.RestoreTripRequest;
 import com.example.tuttiabordo.backend.dto.ScheduledTripDto;
 import com.example.tuttiabordo.backend.security.JwtService.AuthenticatedDriver;
 import com.example.tuttiabordo.backend.service.TransitService;
@@ -17,14 +18,14 @@ import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
 
 /**
- * Comandi sul ciclo di vita di una corsa (avvio, conclusione, cancellazione).
+ * Comandi sul ciclo di vita di una corsa (avvio, conclusione, cancellazione, ripristino).
  * Tutti gli endpoint richiedono un JWT valido con ruolo {@code DRIVER}; l'identità
  * dell'autista viene estratta dal token via {@code @AuthenticationPrincipal} per far rispettare
  * l'ownership esclusiva sulla corsa attiva.
  */
 @RestController
 @RequestMapping("/api/v1/driver/trips")
-@Tag(name = "Autista - Corse", description = "Avvio, conclusione e cancellazione delle corse")
+@Tag(name = "Autista - Corse", description = "Avvio, conclusione, cancellazione e ripristino delle corse")
 @SecurityRequirement(name = OpenApiConfig.BEARER_SCHEME)
 public class TripCommandController {
 
@@ -50,12 +51,21 @@ public class TripCommandController {
         return transitService.endTrip(tripId, user.driverId());
     }
 
-    /** Cancella la corsa con motivazione obbligatoria e genera automaticamente un avviso di servizio. */
+    /** Cancella la corsa per la data indicata (default oggi) con motivazione obbligatoria. */
     @PostMapping("/{tripId}/cancel")
-    @Operation(summary = "Cancella la corsa indicata con motivazione")
+    @Operation(summary = "Cancella la corsa indicata per una specifica data con motivazione")
     public ScheduledTripDto cancel(@PathVariable String tripId,
                                    @Valid @RequestBody CancelTripRequest body,
                                    @AuthenticationPrincipal AuthenticatedDriver user) {
         return transitService.cancelTrip(tripId, body, user.driverId());
+    }
+
+    /** Ripristina una corsa cancellata nella data indicata (default oggi) e notifica i passeggeri. */
+    @PostMapping("/{tripId}/restore")
+    @Operation(summary = "Ripristina la corsa cancellata nella data indicata")
+    public ScheduledTripDto restore(@PathVariable String tripId,
+                                    @Valid @RequestBody(required = false) RestoreTripRequest body,
+                                    @AuthenticationPrincipal AuthenticatedDriver user) {
+        return transitService.restoreTrip(tripId, body, user.driverId());
     }
 }

@@ -8,6 +8,7 @@ import com.example.tuttiabordo.backend.dto.CreateCrowdingReportRequest;
 import com.example.tuttiabordo.backend.dto.CrowdingReportDto;
 import com.example.tuttiabordo.backend.dto.GeoPointDto;
 import com.example.tuttiabordo.backend.dto.PublishAlertRequest;
+import com.example.tuttiabordo.backend.dto.RestoreTripRequest;
 import com.example.tuttiabordo.backend.dto.ScheduledTripDto;
 import com.example.tuttiabordo.backend.dto.ServiceAlertDto;
 import com.example.tuttiabordo.backend.dto.TransitBootstrapDto;
@@ -24,6 +25,8 @@ import com.example.tuttiabordo.backend.model.CrowdingLevel;
 import com.example.tuttiabordo.backend.model.CrowdingReportEntity;
 import com.example.tuttiabordo.backend.model.ScheduledTripEntity;
 import com.example.tuttiabordo.backend.model.ServiceAlertEntity;
+import com.example.tuttiabordo.backend.model.TripCancellationEntity;
+import com.example.tuttiabordo.backend.model.TripCancellationId;
 import com.example.tuttiabordo.backend.model.TripEventType;
 import com.example.tuttiabordo.backend.model.TripStatus;
 import com.example.tuttiabordo.backend.model.VehiclePositionEntity;
@@ -33,6 +36,7 @@ import com.example.tuttiabordo.backend.repository.BusStopRepository;
 import com.example.tuttiabordo.backend.repository.CrowdingReportRepository;
 import com.example.tuttiabordo.backend.repository.ScheduledTripRepository;
 import com.example.tuttiabordo.backend.repository.ServiceAlertRepository;
+import com.example.tuttiabordo.backend.repository.TripCancellationRepository;
 import com.example.tuttiabordo.backend.repository.VehiclePositionRepository;
 import com.example.tuttiabordo.backend.sse.TransitEventBroadcaster;
 import com.fasterxml.jackson.core.JsonProcessingException;
@@ -46,6 +50,9 @@ import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionSynchronization;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 
+import java.time.LocalDate;
+import java.time.format.DateTimeFormatter;
+import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
@@ -72,12 +79,14 @@ public class TransitService {
 
     private static final Logger log = LoggerFactory.getLogger(TransitService.class);
     private static final long ALERT_VALIDITY_MILLIS = 60L * 60L * 1000L;
+    private static final DateTimeFormatter SHORT_DATE_FORMAT = DateTimeFormatter.ofPattern("dd/MM");
     private static final TypeReference<List<GeoPointDto>> GEO_PATH_TYPE = new TypeReference<>() {};
 
     private final BusStopRepository stopRepository;
     private final BusLineRepository lineRepository;
     private final BusLineStopRepository lineStopRepository;
     private final ScheduledTripRepository tripRepository;
+    private final TripCancellationRepository tripCancellationRepository;
     private final VehiclePositionRepository vehicleRepository;
     private final ServiceAlertRepository alertRepository;
     private final CrowdingReportRepository crowdingReportRepository;
@@ -89,6 +98,7 @@ public class TransitService {
                           BusLineRepository lineRepository,
                           BusLineStopRepository lineStopRepository,
                           ScheduledTripRepository tripRepository,
+                          TripCancellationRepository tripCancellationRepository,
                           VehiclePositionRepository vehicleRepository,
                           ServiceAlertRepository alertRepository,
                           CrowdingReportRepository crowdingReportRepository,
@@ -99,6 +109,7 @@ public class TransitService {
         this.lineRepository = lineRepository;
         this.lineStopRepository = lineStopRepository;
         this.tripRepository = tripRepository;
+        this.tripCancellationRepository = tripCancellationRepository;
         this.vehicleRepository = vehicleRepository;
         this.alertRepository = alertRepository;
         this.crowdingReportRepository = crowdingReportRepository;
@@ -129,6 +140,8 @@ public class TransitService {
                 .map(line -> toLineDto(line, stopsByLine.getOrDefault(line.getId(), Collections.emptyList())))
                 .toList();
 
+        LocalDate today = LocalDate.now();
+        Map<String, Map<String, String>> cancelledByTrip = loadAllCancelledDates(today);
         List<ScheduledTripEntity> tripEntities = tripRepository.findAllByOrderByDepartureMinuteAscLineIdAsc();
         Set<String> completedTripIds = new HashSet<>();
         List<ScheduledTripDto> trips = new ArrayList<>(tripEntities.size());
@@ -136,7 +149,7 @@ public class TransitService {
             if (tripEntity.getStatus() == TripStatus.COMPLETED) {
                 completedTripIds.add(tripEntity.getId());
             }
-            trips.add(toTripDto(tripEntity));
+            trips.add(toTripDto(tripEntity, cancelledByTrip.get(tripEntity.getId()), today));
         }
 
         List<VehiclePositionDto> vehicles = vehicleRepository.findAll().stream()
@@ -178,15 +191,17 @@ public class TransitService {
 
     @Transactional(readOnly = true)
     public List<ScheduledTripDto> getAllTrips() {
+        LocalDate today = LocalDate.now();
+        Map<String, Map<String, String>> cancelledByTrip = loadAllCancelledDates(today);
         return tripRepository.findAllByOrderByDepartureMinuteAscLineIdAsc().stream()
-                .map(this::toTripDto)
+                .map(trip -> toTripDto(trip, cancelledByTrip.get(trip.getId()), today))
                 .toList();
     }
 
     /**
      * Transizione {@code SCHEDULED/COMPLETED → ACTIVE} e presa in carico della corsa da parte di {@code driverId}.
      * <p>
-     * Precondizioni: la corsa esiste, non è {@code CANCELLED} e non è già guidata da un altro autista
+     * Precondizioni: la corsa esiste, non è cancellata nella data odierna e non è già guidata da un altro autista
      * (altrimenti solleva {@link TripStateConflictException} → HTTP 409).
      * Postcondizione: salva stato {@code ACTIVE}, azzera eventuali ritardi/affollamento live residui
      * e propaga via SSE {@code TRIP_UPDATED} + {@code TRIP_EVENT(STARTED)}.
@@ -194,8 +209,9 @@ public class TransitService {
     @Transactional
     public ScheduledTripDto startTrip(String tripId, String driverId) {
         ScheduledTripEntity trip = requireTrip(tripId);
-        if (trip.getStatus() == TripStatus.CANCELLED) {
-            throw new TripStateConflictException("Impossibile avviare una corsa cancellata: " + tripId);
+        LocalDate today = LocalDate.now();
+        if (isCancelledToday(trip, today)) {
+            throw new TripStateConflictException("Impossibile avviare una corsa cancellata oggi: " + tripId);
         }
         assertDriverOwnership(trip, driverId);
 
@@ -208,7 +224,7 @@ public class TransitService {
         trip.setUpdatedAtMillis(now);
         tripRepository.save(trip);
 
-        ScheduledTripDto tripDto = toTripDto(trip);
+        ScheduledTripDto tripDto = toTripDto(trip, loadCancelledDatesForTrip(tripId, today), today);
         TripEventDto eventDto = new TripEventDto(
                 TripEventType.STARTED,
                 trip.getId(),
@@ -227,12 +243,13 @@ public class TransitService {
      * <p>
      * Resilienza: se il primo pacchetto GPS arriva prima che il comando {@code /start} venga elaborato
      * e la corsa è ancora {@code SCHEDULED}, la promuove automaticamente ad {@code ACTIVE} assegnando
-     * l'ownership a {@code driverId}. Rifiuta invece aggiornamenti su corse {@code COMPLETED} o {@code CANCELLED}.
+     * l'ownership a {@code driverId}. Rifiuta invece aggiornamenti su corse {@code COMPLETED} o cancellate oggi.
      */
     @Transactional
     public VehiclePositionDto updateVehiclePosition(String tripId, UpdatePositionRequest req, String driverId) {
         ScheduledTripEntity trip = requireTrip(tripId);
-        if (trip.getStatus() == TripStatus.CANCELLED || trip.getStatus() == TripStatus.COMPLETED) {
+        LocalDate today = LocalDate.now();
+        if (isCancelledToday(trip, today) || trip.getStatus() == TripStatus.COMPLETED) {
             throw new TripStateConflictException("La corsa non è attiva: " + tripId);
         }
         assertDriverOwnership(trip, driverId);
@@ -244,8 +261,9 @@ public class TransitService {
         float bearing = Float.isNaN(req.bearing()) ? 0f : ((req.bearing() % 360f) + 360f) % 360f;
 
         boolean transitionedToActive = false;
-        if (trip.getStatus() == TripStatus.SCHEDULED) {
+        if (trip.getStatus() == TripStatus.SCHEDULED || trip.getStatus() == TripStatus.CANCELLED) {
             trip.setStatus(TripStatus.ACTIVE);
+            trip.setCancellationReason("");
             trip.setActiveDriverId(driverId);
             trip.setUpdatedAtMillis(now);
             tripRepository.save(trip);
@@ -260,7 +278,8 @@ public class TransitService {
 
         VehiclePositionDto positionDto = toVehicleDto(entity);
         if (transitionedToActive) {
-            broadcastAfterCommit(TransitEventBroadcaster.EVENT_TRIP_UPDATED, toTripDto(trip));
+            broadcastAfterCommit(TransitEventBroadcaster.EVENT_TRIP_UPDATED,
+                    toTripDto(trip, loadCancelledDatesForTrip(tripId, today), today));
         }
         broadcastAfterCommit(TransitEventBroadcaster.EVENT_VEHICLE_UPDATED, positionDto);
         return positionDto;
@@ -270,18 +289,19 @@ public class TransitService {
      * Conclude regolarmente una corsa ({@code ACTIVE/DELAYED → COMPLETED}), rilascia l'ownership
      * dell'autista e rimuove il marker GPS da {@code vehicle_positions}.
      * <p>
-     * Operazione idempotente: chiamate ripetute su una corsa già {@code COMPLETED} o {@code CANCELLED}
+     * Operazione idempotente: chiamate ripetute su una corsa già {@code COMPLETED} o cancellata oggi
      * restituiscono lo stato attuale senza sollevare errori (utile in caso di retry di rete).
      */
     @Transactional
     public ScheduledTripDto endTrip(String tripId, String driverId) {
         ScheduledTripEntity trip = requireTrip(tripId);
+        LocalDate today = LocalDate.now();
         if (trip.getStatus() == TripStatus.COMPLETED) {
             alertRepository.deleteByTripId(tripId);
-            return toTripDto(trip);
+            return toTripDto(trip, loadCancelledDatesForTrip(tripId, today), today);
         }
-        if (trip.getStatus() == TripStatus.CANCELLED) {
-            return toTripDto(trip);
+        if (isCancelledToday(trip, today)) {
+            return toTripDto(trip, loadCancelledDatesForTrip(tripId, today), today);
         }
         assertDriverOwnership(trip, driverId);
 
@@ -300,7 +320,7 @@ public class TransitService {
             vehicleRepository.deleteById(tripId);
         }
 
-        ScheduledTripDto dto = toTripDto(trip);
+        ScheduledTripDto dto = toTripDto(trip, loadCancelledDatesForTrip(tripId, today), today);
         broadcastAfterCommit(TransitEventBroadcaster.EVENT_TRIP_UPDATED, dto);
         if (removedVehicle) {
             broadcastAfterCommit(TransitEventBroadcaster.EVENT_VEHICLE_REMOVED, Map.of("tripId", tripId));
@@ -309,63 +329,139 @@ public class TransitService {
     }
 
     /**
-     * Cancella definitivamente una corsa ({@code → CANCELLED}) con motivazione obbligatoria,
-     * rimuove l'eventuale posizione live e crea automaticamente un {@link ServiceAlertEntity}
-     * valido 60 minuti, notificando i passeggeri su tutti i canali SSE coinvolti.
+     * Cancella una corsa per la specifica data di servizio indicata (default oggi) con motivazione obbligatoria.
+     * <p>
+     * Se la data è odierna aggiorna lo stato operativo live a {@code CANCELLED}, rimuove l'eventuale
+     * posizione GPS e pubblica un {@link ServiceAlertEntity}; se la data è futura registra la
+     * cancellazione su {@code trip_cancellations} lasciando invariata la corsa di oggi.
      */
     @Transactional
     public ScheduledTripDto cancelTrip(String tripId, CancelTripRequest req, String driverId) {
         ScheduledTripEntity trip = requireTrip(tripId);
-        assertDriverOwnership(trip, driverId);
+        LocalDate today = LocalDate.now();
+        LocalDate targetDate = parseServiceDate(req.serviceDate(), today);
+        boolean isToday = targetDate.equals(today);
+        if (isToday) {
+            assertDriverOwnership(trip, driverId);
+        }
 
         long now = System.currentTimeMillis();
         String reason = req.reason().trim();
-        trip.setStatus(TripStatus.CANCELLED);
-        trip.setDelayMinutes(0);
-        trip.setCancellationReason(reason);
-        trip.setLiveCrowdingLevel(null);
-        trip.setActiveDriverId(null);
-        trip.setUpdatedAtMillis(now);
-        tripRepository.save(trip);
+        TripCancellationEntity cancellation = tripCancellationRepository
+                .findById(new TripCancellationId(tripId, targetDate))
+                .orElseGet(() -> new TripCancellationEntity(tripId, targetDate, reason, now));
+        cancellation.setReason(reason);
+        cancellation.setCreatedAtMillis(now);
+        tripCancellationRepository.save(cancellation);
 
-        boolean removedVehicle = vehicleRepository.existsById(tripId);
-        if (removedVehicle) {
-            vehicleRepository.deleteById(tripId);
+        boolean removedVehicle = false;
+        ServiceAlertDto alertDto = null;
+        if (isToday) {
+            trip.setStatus(TripStatus.CANCELLED);
+            trip.setDelayMinutes(0);
+            trip.setCancellationReason(reason);
+            trip.setLiveCrowdingLevel(null);
+            trip.setActiveDriverId(null);
+            trip.setUpdatedAtMillis(now);
+            tripRepository.save(trip);
+
+            removedVehicle = vehicleRepository.existsById(tripId);
+            if (removedVehicle) {
+                vehicleRepository.deleteById(tripId);
+            }
+
+            String alertMessage = "Corsa " + formatMinute(trip.getDepartureMinute()) + " cancellata: " + reason;
+            ServiceAlertEntity alert = new ServiceAlertEntity(
+                    "cancel-" + tripId + "-" + UUID.randomUUID().toString().substring(0, 8),
+                    trip.getLineId(),
+                    tripId,
+                    alertMessage,
+                    0,
+                    now,
+                    now + ALERT_VALIDITY_MILLIS);
+            alertRepository.save(alert);
+            alertDto = toAlertDto(alert);
+        } else {
+            trip.setUpdatedAtMillis(now);
+            tripRepository.save(trip);
         }
 
-        String alertMessage = "Corsa " + formatMinute(trip.getDepartureMinute()) + " cancellata: " + reason;
-        ServiceAlertEntity alert = new ServiceAlertEntity(
-                "cancel-" + tripId + "-" + UUID.randomUUID().toString().substring(0, 8),
-                trip.getLineId(),
-                tripId,
-                alertMessage,
-                0,
-                now,
-                now + ALERT_VALIDITY_MILLIS);
-        alertRepository.save(alert);
-
-        ScheduledTripDto tripDto = toTripDto(trip);
-        ServiceAlertDto alertDto = toAlertDto(alert);
+        ScheduledTripDto tripDto = toTripDto(trip, loadCancelledDatesForTrip(tripId, today), today);
+        String eventMessage = isToday
+                ? reason
+                : "Corsa del " + targetDate.format(SHORT_DATE_FORMAT) + " cancellata: " + reason;
         TripEventDto eventDto = new TripEventDto(
-                TripEventType.CANCELLED, tripId, trip.getLineId(), reason, 0, now);
+                TripEventType.CANCELLED, tripId, trip.getLineId(), eventMessage, 0, now);
 
         broadcastAfterCommit(TransitEventBroadcaster.EVENT_TRIP_UPDATED, tripDto);
         if (removedVehicle) {
             broadcastAfterCommit(TransitEventBroadcaster.EVENT_VEHICLE_REMOVED, Map.of("tripId", tripId));
         }
-        broadcastAfterCommit(TransitEventBroadcaster.EVENT_ALERT_PUBLISHED, alertDto);
+        if (alertDto != null) {
+            broadcastAfterCommit(TransitEventBroadcaster.EVENT_ALERT_PUBLISHED, alertDto);
+        }
         broadcastAfterCommit(TransitEventBroadcaster.EVENT_TRIP_EVENT, eventDto);
         return tripDto;
     }
 
     /**
+     * Ripristina una corsa precedentemente cancellata nella data indicata (default oggi),
+     * rimuove eventuali avvisi di cancellazione odierni ed emette {@link TripEventType#RESTORED}
+     * verso i passeggeri che seguono la corsa.
+     */
+    @Transactional
+    public ScheduledTripDto restoreTrip(String tripId, RestoreTripRequest req, String driverId) {
+        ScheduledTripEntity trip = requireTrip(tripId);
+        LocalDate today = LocalDate.now();
+        LocalDate targetDate = parseServiceDate(req == null ? null : req.serviceDate(), today);
+        boolean isToday = targetDate.equals(today);
+
+        TripCancellationId cancelId = new TripCancellationId(tripId, targetDate);
+        boolean existedInTable = tripCancellationRepository.existsById(cancelId);
+        if (existedInTable) {
+            tripCancellationRepository.deleteById(cancelId);
+        }
+        boolean wasCancelledToday = isToday && (existedInTable || trip.getStatus() == TripStatus.CANCELLED);
+
+        long now = System.currentTimeMillis();
+        if (isToday) {
+            if (trip.getStatus() == TripStatus.CANCELLED) {
+                trip.setStatus(TripStatus.SCHEDULED);
+                trip.setCancellationReason("");
+                trip.setDelayMinutes(0);
+                trip.setLiveCrowdingLevel(null);
+                trip.setUpdatedAtMillis(now);
+                tripRepository.save(trip);
+            }
+            alertRepository.deleteByTripIdAndIdStartingWith(tripId, "cancel-");
+        } else if (existedInTable) {
+            trip.setUpdatedAtMillis(now);
+            tripRepository.save(trip);
+        }
+
+        ScheduledTripDto tripDto = toTripDto(trip, loadCancelledDatesForTrip(tripId, today), today);
+        if (existedInTable || wasCancelledToday) {
+            String restoredMessage = isToday
+                    ? "Corsa delle " + formatMinute(trip.getDepartureMinute()) + " ripristinata e nuovamente attiva"
+                    : "Corsa delle " + formatMinute(trip.getDepartureMinute())
+                            + " ripristinata per il " + targetDate.format(SHORT_DATE_FORMAT);
+            TripEventDto eventDto = new TripEventDto(
+                    TripEventType.RESTORED, tripId, trip.getLineId(), restoredMessage, 0, now);
+            broadcastAfterCommit(TransitEventBroadcaster.EVENT_TRIP_UPDATED, tripDto);
+            broadcastAfterCommit(TransitEventBroadcaster.EVENT_TRIP_EVENT, eventDto);
+        }
+        return tripDto;
+    }
+
+    /**
      * Aggiorna il livello di affollamento in diretta segnalato dall'autista a bordo
-     * (solo su corse non terminate né cancellate) e notifica i passeggeri che seguono la corsa.
+     * (solo su corse non terminate né cancellate oggi) e notifica i passeggeri che seguono la corsa.
      */
     @Transactional
     public ScheduledTripDto updateLiveCrowding(String tripId, UpdateCrowdingRequest req, String driverId) {
         ScheduledTripEntity trip = requireTrip(tripId);
-        if (trip.getStatus() == TripStatus.CANCELLED || trip.getStatus() == TripStatus.COMPLETED) {
+        LocalDate today = LocalDate.now();
+        if (isCancelledToday(trip, today) || trip.getStatus() == TripStatus.COMPLETED) {
             throw new TripStateConflictException("Impossibile aggiornare affollamento su corsa non attiva: " + tripId);
         }
         assertDriverOwnership(trip, driverId);
@@ -375,7 +471,7 @@ public class TransitService {
         trip.setUpdatedAtMillis(now);
         tripRepository.save(trip);
 
-        ScheduledTripDto tripDto = toTripDto(trip);
+        ScheduledTripDto tripDto = toTripDto(trip, loadCancelledDatesForTrip(tripId, today), today);
         TripEventDto eventDto = new TripEventDto(
                 TripEventType.CROWDING_UPDATED,
                 tripId,
@@ -439,16 +535,17 @@ public class TransitService {
                 .filter(t -> t.getStatus() == TripStatus.ACTIVE || t.getStatus() == TripStatus.DELAYED)
                 .toList();
 
+        LocalDate today = LocalDate.now();
         if (req.delayMinutes() > 0) {
             for (ScheduledTripEntity target : targets) {
-                if (target.getStatus() == TripStatus.CANCELLED || target.getStatus() == TripStatus.COMPLETED) {
+                if (isCancelledToday(target, today) || target.getStatus() == TripStatus.COMPLETED) {
                     continue;
                 }
                 target.setStatus(TripStatus.DELAYED);
                 target.setDelayMinutes(req.delayMinutes());
                 target.setUpdatedAtMillis(now);
                 tripRepository.save(target);
-                updatedTrips.add(toTripDto(target));
+                updatedTrips.add(toTripDto(target, loadCancelledDatesForTrip(target.getId(), today), today));
                 emittedEvents.add(new TripEventDto(
                         TripEventType.DELAYED,
                         target.getId(),
@@ -461,7 +558,7 @@ public class TransitService {
             // Avviso di servizio senza ritardo (es. deviazione temporanea sul percorso):
             // emette TRIP_EVENT(SERVICE_ALERT) per chi segue la corsa senza cambiarne lo stato.
             for (ScheduledTripEntity target : targets) {
-                if (target.getStatus() == TripStatus.CANCELLED || target.getStatus() == TripStatus.COMPLETED) {
+                if (isCancelledToday(target, today) || target.getStatus() == TripStatus.COMPLETED) {
                     continue;
                 }
                 emittedEvents.add(new TripEventDto(
@@ -604,16 +701,71 @@ public class TransitService {
                 deserializePath(entity.getRoadPathJson()));
     }
 
-    private ScheduledTripDto toTripDto(ScheduledTripEntity entity) {
+    private Map<String, Map<String, String>> loadAllCancelledDates(LocalDate fromDate) {
+        Map<String, Map<String, String>> result = new LinkedHashMap<>();
+        for (TripCancellationEntity row : tripCancellationRepository.findByIdServiceDateGreaterThanEqual(fromDate)) {
+            result.computeIfAbsent(row.getTripId(), k -> new LinkedHashMap<>())
+                    .put(row.getServiceDate().toString(), row.getReason());
+        }
+        return result;
+    }
+
+    private Map<String, String> loadCancelledDatesForTrip(String tripId, LocalDate fromDate) {
+        Map<String, String> result = new LinkedHashMap<>();
+        for (TripCancellationEntity row :
+                tripCancellationRepository.findByIdTripIdAndIdServiceDateGreaterThanEqual(tripId, fromDate)) {
+            result.put(row.getServiceDate().toString(), row.getReason());
+        }
+        return result;
+    }
+
+    private boolean isCancelledToday(ScheduledTripEntity trip, LocalDate today) {
+        return tripCancellationRepository.existsById(new TripCancellationId(trip.getId(), today));
+    }
+
+    private static LocalDate parseServiceDate(String rawDate, LocalDate today) {
+        if (rawDate == null || rawDate.trim().isEmpty()) {
+            return today;
+        }
+        LocalDate parsed;
+        try {
+            parsed = LocalDate.parse(rawDate.trim());
+        } catch (DateTimeParseException ex) {
+            throw new IllegalArgumentException("Data di servizio non valida (atteso YYYY-MM-DD): " + rawDate);
+        }
+        if (parsed.isBefore(today)) {
+            throw new IllegalArgumentException("Impossibile operare su una data passata: " + parsed);
+        }
+        return parsed;
+    }
+
+    private ScheduledTripDto toTripDto(ScheduledTripEntity entity,
+                                       Map<String, String> cancelledDates,
+                                       LocalDate today) {
+        Map<String, String> safeDates = (cancelledDates == null || cancelledDates.isEmpty())
+                ? Collections.emptyMap()
+                : Collections.unmodifiableMap(new LinkedHashMap<>(cancelledDates));
+        String todayIso = today.toString();
+        TripStatus effectiveStatus = entity.getStatus();
+        String effectiveReason = entity.getCancellationReason();
+        if (safeDates.containsKey(todayIso)) {
+            effectiveStatus = TripStatus.CANCELLED;
+            effectiveReason = safeDates.get(todayIso);
+        } else if (effectiveStatus == TripStatus.CANCELLED) {
+            // Cambio giorno rispetto a una cancellazione precedente: oggi torna programmata
+            effectiveStatus = TripStatus.SCHEDULED;
+            effectiveReason = "";
+        }
         return new ScheduledTripDto(
                 entity.getId(),
                 entity.getLineId(),
                 entity.getDepartureMinute(),
                 entity.getServiceDays(),
-                entity.getStatus(),
+                effectiveStatus,
                 entity.getDelayMinutes(),
-                entity.getCancellationReason(),
-                entity.getLiveCrowdingLevel());
+                effectiveReason,
+                entity.getLiveCrowdingLevel(),
+                safeDates);
     }
 
     private VehiclePositionDto toVehicleDto(VehiclePositionEntity entity) {
