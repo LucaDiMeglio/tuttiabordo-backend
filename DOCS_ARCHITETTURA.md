@@ -13,7 +13,7 @@ Il sistema adotta un'architettura **client-server disaccoppiata** suddivisa in d
 | `TuttiABordo/` | **App mobile Android** (sia modalità **Passeggero** sia modalità **Autista** nella stessa app) | 100% Java 11 (`minSdk 26`, `compileSdk/targetSdk 37`), Android Views XML, ViewBinding, Material 3, Google Maps & Location, **OkHttp 5.5.1**, **OkHttp-SSE 5.5.1**, **Gson 2.15.0** |
 | `TuttiABordoBackend/` | **Backend REST + SSE** e persistenza relazionale condivisa | Java 17, **Spring Boot 3.5.7** (Web, Data JPA, Security, Validation, Actuator), **Flyway**, **JWT (JJWT 0.12.6)**, **H2** (`dev`), **MySQL 8** (`prod`), **OpenAPI/Swagger** |
 
-> **Documentazione complementare:** questo documento copre l'architettura end-to-end del sistema, il backend Spring Boot, lo schema MySQL, la sicurezza JWT, le API REST/SSE e il deploy su Azure. Per l'architettura interna dettagliata del client mobile (package Android, navigazione Activity/Fragment, motori di dominio in Java puro, strategia GPS/`DriverTrackingService`, mappe/OSRM/Places, notifiche e suite di test unitari), consultare **[`TuttiABordo/DOCS_ANDROID.md`](../TuttiABordo/DOCS_ANDROID.md)**.
+> **Documentazione complementare:** questo documento copre l'architettura end-to-end del sistema, il backend Spring Boot, lo schema MySQL, la sicurezza JWT, le API REST/SSE e il deploy su Azure. Per l'architettura interna dettagliata del client mobile (package Android, navigazione Activity/Fragment, motori di dominio in Java puro, strategia GPS/`DriverTrackingService`, mappe/OSRM/Places, notifiche e suite di test unitari), consultare **[`TuttiABordo/DOCS_ANDROID.md`](https://github.com/LucaDiMeglio/TuttiABordo/blob/main/DOCS_ANDROID.md)**.
 
 ### Perché due modalità di comunicazione (REST + SSE)?
 - **REST (HTTP JSON)**: usato per le operazioni *request/response* (login autista, scaricamento dello snapshot iniziale `/bootstrap`, invio di comandi autista come avvio/fine/cancellazione corsa, aggiornamento GPS, affollamento e avvisi).
@@ -92,12 +92,12 @@ I controller sono intenzionalmente sottili: validano l'input (`@Valid`), estragg
 |---|---|---|
 | `AuthController` | `/api/v1/auth` | Login autista (`POST /login`). |
 | `TransitQueryController` | `/api/v1/transit` | Letture pubbliche per Passeggeri (`/bootstrap`, `/vehicles`, `/alerts`, `/trips`) e stream SSE (`/stream`). |
-| `TripCommandController` | `/api/v1/driver/trips` | Comandi sul ciclo di vita corsa (`POST /{tripId}/start`, `/end`, `/cancel`). |
+| `TripCommandController` | `/api/v1/driver/trips` | Comandi sul ciclo di vita corsa (`POST /{tripId}/start`, `/end`, `/cancel`, `/restore`). |
 | `TripLiveController` | `/api/v1/driver/trips` | Aggiornamenti periodici in marcia (`PUT /{tripId}/position`, `PUT /{tripId}/crowding`). |
 | `DriverReportController` | `/api/v1/driver` | Avvisi di servizio (`POST /alerts`), report affollamento fine corsa (`POST /crowding-reports`) e tracciato stradale linea (`PUT /lines/{lineId}/road-path`). |
 
 ### `dto/` — Contratto JSON verso i client (Java `record` immutabili)
-- **Richieste (input con validazione Bean Validation):** `LoginRequest`, `UpdatePositionRequest`, `UpdateCrowdingRequest`, `CancelTripRequest`, `PublishAlertRequest`, `CreateCrowdingReportRequest`, `UpdateRoadPathRequest`.
+- **Richieste (input con validazione Bean Validation):** `LoginRequest`, `UpdatePositionRequest`, `UpdateCrowdingRequest`, `CancelTripRequest`, `RestoreTripRequest`, `PublishAlertRequest`, `CreateCrowdingReportRequest`, `UpdateRoadPathRequest`.
 - **Risposte (output):** `LoginResponse`, `TransitBootstrapDto`, `BusStopDto`, `BusLineDto`, `ScheduledTripDto`, `VehiclePositionDto`, `ServiceAlertDto`, `CrowdingReportDto`, `TripEventDto`, `GeoPointDto`, `ApiErrorResponse`.
 
 ### `exception/` — Gestione uniforme degli errori HTTP
@@ -109,16 +109,17 @@ I controller sono intenzionalmente sottili: validano l'input (`@Valid`), estragg
 | `GlobalExceptionHandler` | `400` / `401` / `404` / `409` | `@RestControllerAdvice` che converte le eccezioni applicative, `IllegalArgumentException` e `MethodArgumentNotValidException` in JSON coerente (`ApiErrorResponse`). |
 
 ### `model/` — Entità JPA ed Enum di dominio
-- **Enum:** `ServiceDays` (`DAILY`, `WEEKDAYS_AND_SATURDAY`, `WEEKDAYS`), `TripStatus` (`SCHEDULED`, `ACTIVE`, `DELAYED`, `COMPLETED`, `CANCELLED`), `CrowdingLevel` (`LOW`, `MEDIUM`, `HIGH`), `TripEventType` (`STARTED`, `DELAYED`, `CANCELLED`, `CROWDING_UPDATED`).
-- **Entità JPA:** `DriverEntity`, `BusStopEntity`, `BusLineEntity`, `BusLineStopEntity` (con chiave composta `@Embeddable` `BusLineStopId`), `ScheduledTripEntity`, `VehiclePositionEntity`, `ServiceAlertEntity`, `CrowdingReportEntity`.
+- **Enum:** `ServiceDays` (`DAILY`, `WEEKDAYS_AND_SATURDAY`, `WEEKDAYS`), `TripStatus` (`SCHEDULED`, `ACTIVE`, `DELAYED`, `COMPLETED`, `CANCELLED`), `CrowdingLevel` (`LOW`, `MEDIUM`, `HIGH`), `TripEventType` (`STARTED`, `DELAYED`, `SERVICE_ALERT`, `CANCELLED`, `RESTORED`, `CROWDING_UPDATED`).
+- **Entità JPA:** `DriverEntity`, `BusStopEntity`, `BusLineEntity`, `BusLineStopEntity` (con chiave composta `@Embeddable` `BusLineStopId`), `ScheduledTripEntity`, `TripCancellationEntity` (con chiave composta `TripCancellationId`), `VehiclePositionEntity`, `ServiceAlertEntity`, `CrowdingReportEntity`.
 
 ### `repository/` — Accesso dati Spring Data JPA
-Otto interfacce che estendono `JpaRepository`:
+Nove interfacce che estendono `JpaRepository`:
 - `DriverRepository` (`findByUsernameIgnoreCase`)
 - `BusStopRepository` (`findAllByOrderByNameAsc`)
 - `BusLineRepository` (`findAllByOrderByIdAsc`)
 - `BusLineStopRepository` (`findByIdLineIdOrderByIdStopOrderAsc`, `findAllByOrderByIdLineIdAscIdStopOrderAsc`)
 - `ScheduledTripRepository` (`findAllByOrderByDepartureMinuteAscLineIdAsc`, `findByLineIdOrderByDepartureMinuteAsc`)
+- `TripCancellationRepository` (cancellazioni per singola data di servizio e ripristino)
 - `VehiclePositionRepository` (`findByTimestampMillisBefore` — usato dal job anti-veicoli fantasma)
 - `ServiceAlertRepository` (`findByExpiresAtMillisGreaterThanOrderByCreatedAtMillisDesc`)
 - `CrowdingReportRepository` (`findAllByOrderByCreatedAtMillisAsc`)
@@ -130,22 +131,22 @@ Otto interfacce che estendono `JpaRepository`:
 ### `service/` — Logica di business e inizializzazione dati
 - `AuthService`: verifica credenziali autista con BCrypt e delega a `JwtService` la generazione del token.
 - `TransitService`: cuore operativo del backend. Esegue tutte le operazioni in transazione (`@Transactional`), controlla l'ownership dell'autista sulla corsa (`assertDriverOwnership`), registra gli eventi SSE da inviare **solo dopo il commit** su database (`broadcastAfterCommit`) ed esegue il job schedulato `cleanupStaleVehicles()`.
-- `UnisaDataSeeder`: `ApplicationRunner` che popola in modo idempotente gli account autisti e l'intera rete UNISA all'avvio se il DB è vuoto.
+- `UnisaDataSeeder` + `PolylineDecoder`: `ApplicationRunner` che popola in modo idempotente gli account autisti e l'intera rete UNISA (con tracciati stradali reali decodificati da Google Encoded Polyline) all'avvio se il DB è vuoto.
 
 ### `sse/` — Push in tempo reale
 - `TransitEventBroadcaster`: mantiene la lista thread-safe (`CopyOnWriteArrayList<SseEmitter>`) di tutti i client Passeggero connessi, emette l'evento `CONNECTED` alla sottoscrizione, invia i broadcast JSON tipizzati e trasmette un `HEARTBEAT` ogni 15 secondi per mantenere vive le connessioni dietro NAT/proxy.
 
 ### `src/main/resources/` e `src/test/`
 - `application.yml`, `application-dev.yml`, `application-prod.yml`: configurazione multi-profilo.
-- `db/migration/V1__init_schema.sql`: migrazione Flyway dello schema relazionale.
-- `AuthAndQueryApiTest.java` (7 test) e `DriverTripApiTest.java` (6 test): test di integrazione `@SpringBootTest` + `MockMvc` sul profilo `dev` (H2).
+- `db/migration/V1__init_schema.sql`, `V2__fix_sa_conc_coordinates.sql`, `V3__trip_cancellations_by_date.sql`: migrazioni Flyway versionate dello schema relazionale.
+- `AuthAndQueryApiTest.java` (7 test) e `DriverTripApiTest.java` (8 test): 15 test di integrazione `@SpringBootTest` + `MockMvc` sul profilo `dev` (H2).
 
 ---
 
 ## 3. Database MySQL, Flyway e Seeder
 
-### Schema relazionale (`V1__init_schema.sql`)
-Flyway applica automaticamente le migrazioni all'avvio **prima** che Hibernate validi lo schema (`spring.jpa.hibernate.ddl-auto: validate`). Questo garantisce che il codice Java e il database non vadano mai fuori sincrono.
+### Schema relazionale (`V1__init_schema.sql` → `V3__trip_cancellations_by_date.sql`)
+Flyway applica automaticamente le migrazioni all'avvio (`V1` schema iniziale, `V2` correzione coordinate `SA_CONC`, `V3` tabella `trip_cancellations` per cancellazioni/ripristini per data) **prima** che Hibernate validi lo schema (`spring.jpa.hibernate.ddl-auto: validate`). Questo garantisce che il codice Java e il database non vadano mai fuori sincrono.
 
 | Tabella | Chiave Primaria | Colonne chiave e vincoli | Scopo |
 |---|---|---|---|
@@ -154,6 +155,7 @@ Flyway applica automaticamente le migrazioni all'avvio **prima** che Hibernate v
 | `bus_lines` | `id` (`VARCHAR(32)`) | `code`, `name`, `color_hex`, `average_speed_kmh`, `road_path_json` (`TEXT`) | Le 8 linee orientate (`11A/R`, `17A/R`, `23A/R`, `83A/R`); il tracciato stradale è serializzato come array JSON di `GeoPointDto`. |
 | `bus_line_stops` | `(line_id, stop_order)` | `stop_id`, `offset_minutes`, FK → `bus_lines(id)` e `bus_stops(id)`, indice `idx_line_stops_stop` | Tabella associativa ordinata linea–fermata con minutaggio programmato dal capolinea. |
 | `scheduled_trips` | `id` (`VARCHAR(64)`) | `line_id`, `departure_minute`, `service_days`, `status`, `delay_minutes`, `cancellation_reason`, `live_crowding_level`, `active_driver_id`, `updated_at_millis`; FK → `bus_lines(id)`, `drivers(id)`; indice `idx_trips_line_departure` | Le 151 corse giornaliere con stato operativo live e lock logico sull'autista corrente (`active_driver_id`). |
+| `trip_cancellations` | `(trip_id, service_date)` | `reason`, `created_at_millis`; FK → `scheduled_trips(id)`; indice `idx_trip_cancellations_date` | Cancellazioni mirate per singola data di servizio (consente di cancellare o ripristinare una data specifica senza alterare gli altri giorni). |
 | `vehicle_positions` | `trip_id` (`VARCHAR(64)`) | `line_id`, `latitude`, `longitude`, `bearing`, `timestamp_millis`; FK → `scheduled_trips(id)`, `bus_lines(id)`; indice `idx_vehicle_timestamp` | 1 riga per ciascuna corsa attualmente in movimento (aggiornata in-place ad ogni fix GPS). |
 | `service_alerts` | `id` (`VARCHAR(64)`) | `line_id`, `trip_id` (nullable), `message`, `delay_minutes`, `created_at_millis`, `expires_at_millis`; FK → `bus_lines(id)`, `scheduled_trips(id)`; indice `idx_alerts_expires` | Avvisi di traffico/ritardo/cancellazione validi per 60 minuti (`ALERT_VALIDITY_MILLIS`). |
 | `crowding_reports` | `id` (`VARCHAR(64)`) | `trip_id`, `line_id`, `minute_of_day`, `crowding_level`, `note`, `created_at_millis`; FK → `bus_lines(id)`; indice `idx_crowding_line_minute` | Storico dei report di affollamento di fine corsa per le statistiche per fascia oraria. |
@@ -257,7 +259,8 @@ Su ogni richiesta HTTP in ingresso:
 | `GET` | `/api/v1/transit/stream` | Pubblico (Passeggero) | — | `200` `text/event-stream` (`SseEmitter`) | Imposta `X-Accel-Buffering: no`, registra il client in `TransitEventBroadcaster` e invia subito `CONNECTED`. |
 | `POST` | `/api/v1/driver/trips/{tripId}/start` | Autista (`DRIVER`) | Path `tripId` + JWT | `200` `ScheduledTripDto` | Verifica che non sia `CANCELLED` né di un altro autista; imposta `ACTIVE`, `activeDriverId`, `delay=0`; broadcast SSE `TRIP_UPDATED` + `TRIP_EVENT(STARTED)`. |
 | `POST` | `/api/v1/driver/trips/{tripId}/end` | Autista (`DRIVER`) | Path `tripId` + JWT | `200` `ScheduledTripDto` | Idempotente se già `COMPLETED`/`CANCELLED`; imposta `COMPLETED`, azzera `activeDriverId`/`liveCrowdingLevel`, elimina riga da `vehicle_positions`; broadcast SSE `TRIP_UPDATED` (+ `VEHICLE_REMOVED`). |
-| `POST` | `/api/v1/driver/trips/{tripId}/cancel` | Autista (`DRIVER`) | Path `tripId` + `CancelTripRequest(reason)` | `200` `ScheduledTripDto` | Imposta `CANCELLED` + motivazione, elimina eventuale posizione GPS, crea un `ServiceAlert` di 60 min; broadcast SSE `TRIP_UPDATED`, `VEHICLE_REMOVED`, `ALERT_PUBLISHED`, `TRIP_EVENT(CANCELLED)`. |
+| `POST` | `/api/v1/driver/trips/{tripId}/cancel` | Autista (`DRIVER`) | Path `tripId` + `CancelTripRequest(reason, serviceDate?)` | `200` `ScheduledTripDto` | Registra cancellazione per data (default oggi) con motivazione, elimina eventuale posizione GPS se odierna, crea un `ServiceAlert` di 60 min; broadcast SSE `TRIP_UPDATED`, `VEHICLE_REMOVED`, `ALERT_PUBLISHED`, `TRIP_EVENT(CANCELLED)`. |
+| `POST` | `/api/v1/driver/trips/{tripId}/restore` | Autista (`DRIVER`) | Path `tripId` + `RestoreTripRequest(serviceDate?)` | `200` `ScheduledTripDto` | Rimuove la cancellazione per la data indicata (default oggi) e ripristina lo stato `SCHEDULED`; broadcast SSE `TRIP_UPDATED`, `TRIP_EVENT(RESTORED)`. |
 | `PUT` | `/api/v1/driver/trips/{tripId}/position` | Autista (`DRIVER`) | Path `tripId` + `UpdatePositionRequest(lat, lng, bearing, timestampMillis)` | `200` `VehiclePositionDto` | Rifiuta se corsa `CANCELLED`/`COMPLETED` o di altro autista; se era `SCHEDULED` la promuove ad `ACTIVE`; fa upsert su `vehicle_positions`; broadcast SSE `VEHICLE_UPDATED` (e `TRIP_UPDATED` se appena attivata). |
 | `PUT` | `/api/v1/driver/trips/{tripId}/crowding` | Autista (`DRIVER`) | Path `tripId` + `UpdateCrowdingRequest(level)` | `200` `ScheduledTripDto` | Aggiorna `live_crowding_level` sulla corsa attiva; broadcast SSE `TRIP_UPDATED` + `TRIP_EVENT(CROWDING_UPDATED)`. |
 | `POST` | `/api/v1/driver/alerts` | Autista (`DRIVER`) | `PublishAlertRequest(lineId, tripId?, message, delayMinutes)` | `201` `ServiceAlertDto` | Salva avviso (valido 60 min). Se `delayMinutes > 0`, marca `DELAYED` la corsa indicata (o tutte le corse attive della linea); broadcast SSE `ALERT_PUBLISHED`, `TRIP_UPDATED`, `TRIP_EVENT(DELAYED)`. |
@@ -411,12 +414,12 @@ sequenceDiagram
 
 ## 7. Integrazione con `TuttiABordo` (App Android)
 
-L'app Android **non usa Retrofit né framework di Dependency Injection (Hilt/Dagger)**, in coerenza con i vincoli di leggerezza e 100% Java di `TuttiABordo/app/AGENTS.md`. Tutta la comunicazione con il backend è concentrata in un layer snello basato su **OkHttp + OkHttp-SSE + Gson**.
+L'app Android **non usa Retrofit né framework di Dependency Injection (Hilt/Dagger)**, mantenendo uno stack snello e 100% Java 11. Tutta la comunicazione con il backend è concentrata in un layer dedicato basato su **OkHttp + OkHttp-SSE + Gson**.
 
-> Per l'analisi completa dell'architettura interna dell'app Android (tutti i package UI, `domain/`, `location/`, `notification/`, `data/source/` e i 123 unit test), vedere **[`TuttiABordo/DOCS_ANDROID.md`](../TuttiABordo/DOCS_ANDROID.md)**.
+> Per l'analisi completa dell'architettura interna dell'app Android (tutti i package UI, `domain/`, `location/`, `notification/`, `data/source/` e i 139 unit test), vedere **[`TuttiABordo/DOCS_ANDROID.md`](https://github.com/LucaDiMeglio/TuttiABordo/blob/main/DOCS_ANDROID.md)**.
 
 ### Configurazione URL e sicurezza di rete
-- **`TuttiABordo/local.properties`** *(mai versionato)*: contiene `MAPS_API_KEY=<YOUR_GOOGLE_MAPS_API_KEY>` e `API_BASE_URL=https://tuttiabordo-api-andwcycqejg2ffcz.uaenorth-01.azurewebsites.net` (se `API_BASE_URL` è omesso o vuoto, l'app gira in modalità locale/demo offline).
+- **`TuttiABordo/local.properties`** *(mai versionato)*: contiene `MAPS_API_KEY=<YOUR_GOOGLE_MAPS_API_KEY>` e `API_BASE_URL=https://<YOUR_BACKEND_HOST>` (se `API_BASE_URL` è omesso o vuoto, l'app gira in modalità locale/demo offline).
 - **`app/build.gradle.kts` & `gradle/libs.versions.toml`**:
   - dichiara `okhttp:5.5.1`, `okhttp-sse:5.5.1`, `gson:2.15.0`;
   - genera `BuildConfig.API_BASE_URL`, `BuildConfig.REMOTE_BACKEND_ENABLED` (booleano `true` se `API_BASE_URL` è non vuoto), `BuildConfig.MAPS_API_KEY` e `BuildConfig.MAPS_KEY_CONFIGURED`.
@@ -432,7 +435,7 @@ L'app Android **non usa Retrofit né framework di Dependency Injection (Hilt/Dag
 | `data/remote/TokenStore.java` | Salva `jwt_token`, `jwt_expires_at`, `driver_id`, `driver_name` e `current_role` in `SharedPreferences` (`tuttiabordo_auth`). Se il token è scaduto, invalida automaticamente la sessione autista. |
 | `data/remote/ApiClient.java` | Wrapper OkHttp con due client: `httpClient` per REST (connect 10s, read/write 15s) e `sseClient` con `readTimeout = 0` per stream SSE persistente. Aggiunge automaticamente `Authorization: Bearer <jwt>` se `authenticated = true` e solleva `ApiException(statusCode, message)` su errori HTTP. |
 | `data/remote/ApiDtos.java` | Classi DTO Java con annotazioni `@SerializedName` (indispensabili per non rompere la serializzazione Gson quando R8 è attivo in release). |
-| `data/remote/TransitDtoMapper.java` | Converte in modo difensivo i DTO Gson nei modelli immutabili di dominio (`BusStop`, `BusLine`, `ScheduledTrip`, `VehiclePosition`, `ServiceAlert`, `CrowdingReport`, `TripEvent`), scartando payload malformati senza crashare l'app. Coperto da unit test in `app/src/test/.../TransitDtoMapperTest.java` (parte della suite di 123 test unitari Android). |
+| `data/remote/TransitDtoMapper.java` | Converte in modo difensivo i DTO Gson nei modelli immutabili di dominio (`BusStop`, `BusLine`, `ScheduledTrip`, `VehiclePosition`, `ServiceAlert`, `CrowdingReport`, `TripEvent`), scartando payload malformati senza crashare l'app. Coperto da unit test in `app/src/test/.../TransitDtoMapperTest.java` (parte della suite di 139 test unitari Android). |
 | `data/remote/RemoteAuthRepository.java` | Implementa `AuthRepository`: esegue `POST /api/v1/auth/login` su un `ExecutorService` dedicato (`loginDriverAsync`), distingue `400`/`401`/`403` (`onInvalidCredentials`) da errori di rete (`onNetworkError`) e consegna il risultato sul Main Thread. |
 | `data/remote/TransitSseClient.java` | Gestisce `EventSource` di OkHttp-SSE su `/api/v1/transit/stream` con riconnessione automatica a backoff esponenziale (`1s → 30s`). |
 | `data/remote/RemoteTransitRepository.java` | Implementa `TransitRepository`: cache thread-safe con fallback `UnisaDatasetFactory`, bootstrap REST, applicazione incrementale degli eventi SSE, invio ordinato dei comandi autista su `commandExecutor` (single-thread) con *optimistic update*, riconciliazione su errore via `refreshBootstrapAsync()` e notifiche ai `Listener` sul Main Thread. |
@@ -441,8 +444,8 @@ L'app Android **non usa Retrofit né framework di Dependency Injection (Hilt/Dag
 Tutti i componenti dipendono **solo dalle interfacce** `AuthRepository` e `TransitRepository` (nessun riferimento diretto a OkHttp/JSON nella UI):
 - **Autenticazione:** `ui/common/LoginActivity` chiama `authRepository.loginDriverAsync(...)`; logout in `PassengerMainActivity` e `DriverTripSelectionActivity`.
 - **Lato Autista:**
-  - `ui/driver/DriverTripSelectionActivity`: legge linee/corse, permette la cancellazione (`cancelTrip`).
-  - `ui/driver/DriverConsoleActivity`: applica lo Strategy Pattern tramite `LocationProvider`, invoca `startTrip`, `endTrip`, `cancelTrip`, `updateLiveCrowding`, `publishAlert`, `submitCrowdingReport` e, in modalità simulatore (`SimulatedGpsProvider`), `updateVehiclePosition`.
+  - `ui/driver/DriverTripSelectionActivity`: legge linee/corse, permette la cancellazione (`cancelTrip`) e il ripristino (`restoreTrip`) per data.
+  - `ui/driver/DriverConsoleActivity`: applica lo Strategy Pattern tramite `LocationProvider`, invoca `startTrip`, `endTrip`, `cancelTrip`, `restoreTrip`, `updateLiveCrowding`, `publishAlert`, `submitCrowdingReport` e, in modalità simulatore (`SimulatedGpsProvider`), `updateVehiclePosition`.
   - `location/DriverTrackingService`: Foreground Service GPS (`location`) attivo in background durante una corsa in modalità **GPS reale**; riceve i fix da `RealGpsProvider` e li invia a `RepositoryProvider.transit(this).updateVehiclePosition(...)`.
 - **Lato Passeggero (osservatori `TransitRepository.Listener`):**
   - `TuttiABordoApp` + `notification/TripNotificationManager`: ascolta `onTripEvent` per emettere notifiche locali sulle corse seguite.
@@ -452,8 +455,7 @@ Tutti i componenti dipendono **solo dalle interfacce** `AuthRepository` e `Trans
 
 ## 8. Deploy e configurazione su Microsoft Azure
 
-Il backend gira su **Azure App Service (Linux, Java 17 SE)** collegato ad **Azure Database for MySQL Flexible Server (MySQL 8.x)** all'URL pubblico:
-`https://tuttiabordo-api-andwcycqejg2ffcz.uaenorth-01.azurewebsites.net`
+Il backend gira su **Azure App Service (Linux, Java 17 SE)** collegato ad **Azure Database for MySQL Flexible Server (MySQL 8.x)**.
 
 ### Build artifact (`build.gradle`)
 - Compila con **Java 17** e flag `-parameters` (necessario per binding parametri Spring MVC).
@@ -464,7 +466,7 @@ Il backend gira su **Azure App Service (Linux, Java 17 SE)** collegato ad **Azur
 Ad ogni `git push` sul branch `main` (o avvio manuale `workflow_dispatch`):
 1. Checkout del repository su runner `ubuntu-latest`.
 2. Setup **Eclipse Temurin Java 17** con cache Gradle.
-3. Esecuzione di `./gradlew --no-daemon test bootJar` — **il deploy avviene solo se tutti i test di integrazione passano** (13/13).
+3. Esecuzione di `./gradlew --no-daemon test bootJar` — **il deploy avviene solo se tutti i test di integrazione passano** (15/15).
 4. Azione `azure/webapps-deploy@v3` che carica `build/libs/app.jar` sull'App Service usando:
    - GitHub Variable `AZURE_WEBAPP_NAME`
    - GitHub Secret `AZURE_WEBAPP_PUBLISH_PROFILE`

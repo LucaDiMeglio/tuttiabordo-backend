@@ -4,5 +4,18 @@ out/
 .idea/
 *.iml
 *.log
+.DS_Store
+Thumbs.db
+
+# Segreti, credenziali locali e profili cloud
 .env
+.env.*
 application-local.yml
+*.PublishSettings
+*.jks
+*.p12
+*.pem
+
+# File locali / note interne
+AGENTS.md
+.agent/
