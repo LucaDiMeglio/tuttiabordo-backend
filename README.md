@@ -8,7 +8,7 @@ Backend **Java 17 / Spring Boot 3.5** per la sincronizzazione in tempo reale tra
 - **Real-time:** Server-Sent Events (`GET /api/v1/transit/stream`, heartbeat ogni 15s, header anti-buffering cloud)
 - **Sicurezza:** Spring Security stateless, JWT **HMAC-SHA256** (`JJWT 0.12.6`, scadenza 12h), password cifrate con **BCrypt**
 - **API Docs & CI/CD:** Springdoc OpenAPI / Swagger UI (`2.8.13`), Docker multi-stage, GitHub Actions (`.github/workflows/deploy-azure.yml`)
-- **Testing:** `@SpringBootTest` + `MockMvc` (15 test di integrazione)
+- **Testing:** `@SpringBootTest` + `MockMvc` (16 test di integrazione)
 
 ## Prerequisiti
 - **JDK 17+** configurato in `JAVA_HOME`
@@ -49,7 +49,7 @@ docker compose up --build
 ## Build e Test
 
 ```powershell
-# Eseguire tutti i 15 test di integrazione (profilo dev / H2)
+# Eseguire tutti i 16 test di integrazione (profilo dev / H2)
 .\gradlew.bat --no-daemon test
 
 # Generare il fat JAR eseguibile (build/libs/app.jar)

@@ -121,7 +121,7 @@ Nove interfacce che estendono `JpaRepository`:
 - `ScheduledTripRepository` (`findAllByOrderByDepartureMinuteAscLineIdAsc`, `findByLineIdOrderByDepartureMinuteAsc`)
 - `TripCancellationRepository` (cancellazioni per singola data di servizio e ripristino)
 - `VehiclePositionRepository` (`findByTimestampMillisBefore` — usato dal job anti-veicoli fantasma)
-- `ServiceAlertRepository` (`findByExpiresAtMillisGreaterThanOrderByCreatedAtMillisDesc`)
+- `ServiceAlertRepository` (`findByExpiresAtMillisGreaterThanOrderByCreatedAtMillisDesc`, `deleteByTripId`, `deleteByTripIdAndIdStartingWith`, `deleteByTripIdAndDelayMinutesGreaterThan`, `deleteByLineIdAndTripIdIsNullAndDelayMinutesGreaterThan`)
 - `CrowdingReportRepository` (`findAllByOrderByCreatedAtMillisAsc`)
 
 ### `security/` — Autenticazione stateless JWT
@@ -139,7 +139,7 @@ Nove interfacce che estendono `JpaRepository`:
 ### `src/main/resources/` e `src/test/`
 - `application.yml`, `application-dev.yml`, `application-prod.yml`: configurazione multi-profilo.
 - `db/migration/V1__init_schema.sql`, `V2__fix_sa_conc_coordinates.sql`, `V3__trip_cancellations_by_date.sql`: migrazioni Flyway versionate dello schema relazionale.
-- `AuthAndQueryApiTest.java` (7 test) e `DriverTripApiTest.java` (8 test): 15 test di integrazione `@SpringBootTest` + `MockMvc` sul profilo `dev` (H2).
+- `AuthAndQueryApiTest.java` (7 test) e `DriverTripApiTest.java` (9 test): 16 test di integrazione `@SpringBootTest` + `MockMvc` sul profilo `dev` (H2).
 
 ---
 
@@ -252,18 +252,18 @@ Su ogni richiesta HTTP in ingresso:
 | Metodo | URL | Chi può chiamarlo | Input (DTO / Parametri) | Output (HTTP + DTO) | Azione interna (`Service` + DB + SSE) |
 |---|---|---|---|---|---|
 | `POST` | `/api/v1/auth/login` | Pubblico (Autista) | `LoginRequest` (`username`, `password`) | `200` `LoginResponse` (`token`, `role`, `driverId`, `fullName`, `expiresAtMillis`) | Verifica BCrypt su `drivers` ed emette JWT HS256 (12h). |
-| `GET` | `/api/v1/transit/bootstrap` | Pubblico (Passeggero) | — | `200` `TransitBootstrapDto` | Legge in un'unica transazione `readOnly` fermate, linee+fermate, corse, veicoli attivi, avvisi non scaduti e storico affollamento. |
+| `GET` | `/api/v1/transit/bootstrap` | Pubblico (Passeggero) | — | `200` `TransitBootstrapDto` | Legge in un'unica transazione `readOnly` fermate, linee+fermate, corse, veicoli attivi, avvisi normalizzati (solo corse attive per avvisi operativi e sola cancellazione per corse soppresse) e storico affollamento. |
 | `GET` | `/api/v1/transit/vehicles` | Pubblico (Passeggero) | — | `200` `List<VehiclePositionDto>` | Restituisce tutte le righe correnti di `vehicle_positions`. |
-| `GET` | `/api/v1/transit/alerts` | Pubblico (Passeggero) | — | `200` `List<ServiceAlertDto>` | Restituisce gli avvisi con `expires_at_millis > now` ordinati dal più recente. |
+| `GET` | `/api/v1/transit/alerts` | Pubblico (Passeggero) | — | `200` `List<ServiceAlertDto>` | Restituisce gli avvisi non scaduti filtrati con `filterActiveAlerts` (solo corse attive per ritardi/traffico, ultimo ritardo per corsa, sola cancellazione per corse cancellate) ordinati dal più recente. |
 | `GET` | `/api/v1/transit/trips` | Pubblico (Passeggero) | — | `200` `List<ScheduledTripDto>` | Restituisce tutte le corse ordinate per `departure_minute`, `line_id`. |
 | `GET` | `/api/v1/transit/stream` | Pubblico (Passeggero) | — | `200` `text/event-stream` (`SseEmitter`) | Imposta `X-Accel-Buffering: no`, registra il client in `TransitEventBroadcaster` e invia subito `CONNECTED`. |
 | `POST` | `/api/v1/driver/trips/{tripId}/start` | Autista (`DRIVER`) | Path `tripId` + JWT | `200` `ScheduledTripDto` | Verifica che non sia `CANCELLED` né di un altro autista; imposta `ACTIVE`, `activeDriverId`, `delay=0`; broadcast SSE `TRIP_UPDATED` + `TRIP_EVENT(STARTED)`. |
 | `POST` | `/api/v1/driver/trips/{tripId}/end` | Autista (`DRIVER`) | Path `tripId` + JWT | `200` `ScheduledTripDto` | Idempotente se già `COMPLETED`/`CANCELLED`; imposta `COMPLETED`, azzera `activeDriverId`/`liveCrowdingLevel`, elimina riga da `vehicle_positions`; broadcast SSE `TRIP_UPDATED` (+ `VEHICLE_REMOVED`). |
-| `POST` | `/api/v1/driver/trips/{tripId}/cancel` | Autista (`DRIVER`) | Path `tripId` + `CancelTripRequest(reason, serviceDate?)` | `200` `ScheduledTripDto` | Registra cancellazione per data (default oggi) con motivazione, elimina eventuale posizione GPS se odierna, crea un `ServiceAlert` di 60 min; broadcast SSE `TRIP_UPDATED`, `VEHICLE_REMOVED`, `ALERT_PUBLISHED`, `TRIP_EVENT(CANCELLED)`. |
+| `POST` | `/api/v1/driver/trips/{tripId}/cancel` | Autista (`DRIVER`) | Path `tripId` + `CancelTripRequest(reason, serviceDate?)` | `200` `ScheduledTripDto` | Registra cancellazione per data (default oggi) con motivazione; se odierna elimina posizione GPS ed eventuali avvisi precedenti sulla corsa (`deleteByTripId`) prima di creare il `ServiceAlert` `cancel-...` di 60 min; broadcast SSE `TRIP_UPDATED`, `VEHICLE_REMOVED`, `ALERT_PUBLISHED`, `TRIP_EVENT(CANCELLED)`. |
 | `POST` | `/api/v1/driver/trips/{tripId}/restore` | Autista (`DRIVER`) | Path `tripId` + `RestoreTripRequest(serviceDate?)` | `200` `ScheduledTripDto` | Rimuove la cancellazione per la data indicata (default oggi) e ripristina lo stato `SCHEDULED`; broadcast SSE `TRIP_UPDATED`, `TRIP_EVENT(RESTORED)`. |
 | `PUT` | `/api/v1/driver/trips/{tripId}/position` | Autista (`DRIVER`) | Path `tripId` + `UpdatePositionRequest(lat, lng, bearing, timestampMillis)` | `200` `VehiclePositionDto` | Rifiuta se corsa `CANCELLED`/`COMPLETED` o di altro autista; se era `SCHEDULED` la promuove ad `ACTIVE`; fa upsert su `vehicle_positions`; broadcast SSE `VEHICLE_UPDATED` (e `TRIP_UPDATED` se appena attivata). |
 | `PUT` | `/api/v1/driver/trips/{tripId}/crowding` | Autista (`DRIVER`) | Path `tripId` + `UpdateCrowdingRequest(level)` | `200` `ScheduledTripDto` | Aggiorna `live_crowding_level` sulla corsa attiva; broadcast SSE `TRIP_UPDATED` + `TRIP_EVENT(CROWDING_UPDATED)`. |
-| `POST` | `/api/v1/driver/alerts` | Autista (`DRIVER`) | `PublishAlertRequest(lineId, tripId?, message, delayMinutes)` | `201` `ServiceAlertDto` | Salva avviso (valido 60 min). Se `delayMinutes > 0`, marca `DELAYED` la corsa indicata (o tutte le corse attive della linea); broadcast SSE `ALERT_PUBLISHED`, `TRIP_UPDATED`, `TRIP_EVENT(DELAYED)`. |
+| `POST` | `/api/v1/driver/alerts` | Autista (`DRIVER`) | `PublishAlertRequest(lineId, tripId?, message, delayMinutes)` | `201` `ServiceAlertDto` | Rifiuta con `409 Conflict` se la corsa è `COMPLETED` o cancellata oggi. Se `delayMinutes > 0`, rimuove i precedenti avvisi di ritardo della stessa corsa (o di linea) sostituendoli con il nuovo e marca `DELAYED` la corsa indicata (o le corse attive della linea); broadcast SSE `ALERT_PUBLISHED`, `TRIP_UPDATED`, `TRIP_EVENT(DELAYED)`. |
 | `POST` | `/api/v1/driver/crowding-reports` | Autista (`DRIVER`) | `CreateCrowdingReportRequest(tripId, lineId, minuteOfDay, level, note)` | `201` `CrowdingReportDto` | Inserisce un nuovo record in `crowding_reports` per lo storico fasce orarie; broadcast SSE `CROWDING_REPORT_ADDED`. |
 | `PUT` | `/api/v1/driver/lines/{lineId}/road-path` | Autista (`DRIVER`) | Path `lineId` + `UpdateRoadPathRequest(path ≥ 2 punti)` | `200` `BusLineDto` | Aggiorna `road_path_json` su `bus_lines`; broadcast SSE `LINE_PATH_UPDATED`. |
 | `GET` | `/actuator/health` | Pubblico | — | `200` `{"status":"UP"}` | Verifica salute dell'app e connessione DB. |
@@ -385,14 +385,14 @@ sequenceDiagram
 
 ### Flusso C — Chiusura / Cancellazione corsa, pulizia veicoli stale e gestione errori
 
-1. **Chiusura regolare (`POST /end`):** marca `COMPLETED`, libera `active_driver_id`, rimuove la riga da `vehicle_positions` e invia `TRIP_UPDATED` + `VEHICLE_REMOVED` (il marker sparisce dalla mappa dei passeggeri). L'operazione è **idempotente**: chiamarla due volte non produce errore.
-2. **Cancellazione (`POST /cancel`):** richiede una motivazione non vuota (`@NotBlank`), imposta `CANCELLED`, rimuove la posizione GPS, crea automaticamente un `ServiceAlert` di 60 minuti e propaga `TRIP_UPDATED`, `VEHICLE_REMOVED`, `ALERT_PUBLISHED` e `TRIP_EVENT(CANCELLED)`.
+1. **Chiusura regolare (`POST /end`):** marca `COMPLETED`, libera `active_driver_id`, rimuove la riga da `vehicle_positions` e invia `TRIP_UPDATED` + `VEHICLE_REMOVED` (il marker sparisce dalla mappa e gli avvisi operativi/ritardo della corsa conclusa non vengono più esposti nella vista generale della linea). L'operazione è **idempotente**: chiamarla due volte non produce errore.
+2. **Cancellazione (`POST /cancel`):** richiede una motivazione non vuota (`@NotBlank`), imposta `CANCELLED`, rimuove la posizione GPS ed eventuali avvisi precedenti sulla corsa (`deleteByTripId`), crea automaticamente un `ServiceAlert` di cancellazione (`cancel-...`) valido 60 minuti e propaga `TRIP_UPDATED`, `VEHICLE_REMOVED`, `ALERT_PUBLISHED` e `TRIP_EVENT(CANCELLED)`.
 3. **Pulizia automatica veicoli inattivi (`cleanupStaleVehicles`):** ogni 60 secondi `TransitService` elimina da `vehicle_positions` qualsiasi mezzo che non trasmette da oltre **3 minuti** (`STALE_VEHICLE_TIMEOUT_MILLIS=180000`), libera `active_driver_id` ed emette `VEHICLE_REMOVED`, evitando pullman "fantasma" se il telefono dell'autista si spegne o perde campo.
 4. **Gestione errori (`GlobalExceptionHandler`):** ogni violazione di business o validazione viene tradotta in `ApiErrorResponse(status, error, message, timestampMillis)`:
    - `400 Bad Request`: input non valido (`@Valid`, coordinate fuori `[-90,90]`/`[-180,180]`, motivazione vuota, JSON malformato).
    - `401 Unauthorized`: credenziali errate o token JWT mancante/scaduto su `/api/v1/driver/**`.
    - `404 Not Found`: `tripId` o `lineId` inesistente.
-   - `409 Conflict`: tentativo di avviare una corsa `CANCELLED` oppure corsa già guidata da un altro autista (`assertDriverOwnership`). Lato Android, se un comando remoto fallisce, `RemoteTransitRepository` richiama `refreshBootstrapAsync()` per riallineare la cache locale allo stato reale del server.
+   - `409 Conflict`: tentativo di avviare/inviare avvisi su una corsa `CANCELLED` o `COMPLETED` oppure corsa già guidata da un altro autista (`assertDriverOwnership`). Lato Android, se un comando remoto fallisce, `RemoteTransitRepository` richiama `refreshBootstrapAsync()` per riallineare la cache locale allo stato reale del server.
 
 ```mermaid
 sequenceDiagram
@@ -416,7 +416,7 @@ sequenceDiagram
 
 L'app Android **non usa Retrofit né framework di Dependency Injection (Hilt/Dagger)**, mantenendo uno stack snello e 100% Java 11. Tutta la comunicazione con il backend è concentrata in un layer dedicato basato su **OkHttp + OkHttp-SSE + Gson**.
 
-> Per l'analisi completa dell'architettura interna dell'app Android (tutti i package UI, `domain/`, `location/`, `notification/`, `data/source/` e i 139 unit test), vedere **[`TuttiABordo/DOCS_ANDROID.md`](https://github.com/LucaDiMeglio/TuttiABordo/blob/main/DOCS_ANDROID.md)**.
+> Per l'analisi completa dell'architettura interna dell'app Android (tutti i package UI, `domain/`, `location/`, `notification/`, `data/source/` e i 146 unit test), vedere **[`TuttiABordo/DOCS_ANDROID.md`](https://github.com/LucaDiMeglio/TuttiABordo/blob/main/DOCS_ANDROID.md)**.
 
 ### Configurazione URL e sicurezza di rete
 - **`TuttiABordo/local.properties`** *(mai versionato)*: contiene `MAPS_API_KEY=<YOUR_GOOGLE_MAPS_API_KEY>` e `API_BASE_URL=https://<YOUR_BACKEND_HOST>` (se `API_BASE_URL` è omesso o vuoto, l'app gira in modalità locale/demo offline).
@@ -435,7 +435,7 @@ L'app Android **non usa Retrofit né framework di Dependency Injection (Hilt/Dag
 | `data/remote/TokenStore.java` | Salva `jwt_token`, `jwt_expires_at`, `driver_id`, `driver_name` e `current_role` in `SharedPreferences` (`tuttiabordo_auth`). Se il token è scaduto, invalida automaticamente la sessione autista. |
 | `data/remote/ApiClient.java` | Wrapper OkHttp con due client: `httpClient` per REST (connect 10s, read/write 15s) e `sseClient` con `readTimeout = 0` per stream SSE persistente. Aggiunge automaticamente `Authorization: Bearer <jwt>` se `authenticated = true` e solleva `ApiException(statusCode, message)` su errori HTTP. |
 | `data/remote/ApiDtos.java` | Classi DTO Java con annotazioni `@SerializedName` (indispensabili per non rompere la serializzazione Gson quando R8 è attivo in release). |
-| `data/remote/TransitDtoMapper.java` | Converte in modo difensivo i DTO Gson nei modelli immutabili di dominio (`BusStop`, `BusLine`, `ScheduledTrip`, `VehiclePosition`, `ServiceAlert`, `CrowdingReport`, `TripEvent`), scartando payload malformati senza crashare l'app. Coperto da unit test in `app/src/test/.../TransitDtoMapperTest.java` (parte della suite di 139 test unitari Android). |
+| `data/remote/TransitDtoMapper.java` | Converte in modo difensivo i DTO Gson nei modelli immutabili di dominio (`BusStop`, `BusLine`, `ScheduledTrip`, `VehiclePosition`, `ServiceAlert`, `CrowdingReport`, `TripEvent`), scartando payload malformati senza crashare l'app. Coperto da unit test in `app/src/test/.../TransitDtoMapperTest.java` (parte della suite di 146 test unitari Android). |
 | `data/remote/RemoteAuthRepository.java` | Implementa `AuthRepository`: esegue `POST /api/v1/auth/login` su un `ExecutorService` dedicato (`loginDriverAsync`), distingue `400`/`401`/`403` (`onInvalidCredentials`) da errori di rete (`onNetworkError`) e consegna il risultato sul Main Thread. |
 | `data/remote/TransitSseClient.java` | Gestisce `EventSource` di OkHttp-SSE su `/api/v1/transit/stream` con riconnessione automatica a backoff esponenziale (`1s → 30s`). |
 | `data/remote/RemoteTransitRepository.java` | Implementa `TransitRepository`: cache thread-safe con fallback `UnisaDatasetFactory`, bootstrap REST, applicazione incrementale degli eventi SSE, invio ordinato dei comandi autista su `commandExecutor` (single-thread) con *optimistic update*, riconciliazione su errore via `refreshBootstrapAsync()` e notifiche ai `Listener` sul Main Thread. |
@@ -466,7 +466,7 @@ Il backend gira su **Azure App Service (Linux, Java 17 SE)** collegato ad **Azur
 Ad ogni `git push` sul branch `main` (o avvio manuale `workflow_dispatch`):
 1. Checkout del repository su runner `ubuntu-latest`.
 2. Setup **Eclipse Temurin Java 17** con cache Gradle.
-3. Esecuzione di `./gradlew --no-daemon test bootJar` — **il deploy avviene solo se tutti i test di integrazione passano** (15/15).
+3. Esecuzione di `./gradlew --no-daemon test bootJar` — **il deploy avviene solo se tutti i test di integrazione passano** (16/16).
 4. Azione `azure/webapps-deploy@v3` che carica `build/libs/app.jar` sull'App Service usando:
    - GitHub Variable `AZURE_WEBAPP_NAME`
    - GitHub Secret `AZURE_WEBAPP_PUBLISH_PROFILE`

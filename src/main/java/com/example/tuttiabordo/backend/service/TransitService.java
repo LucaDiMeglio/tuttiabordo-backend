@@ -143,24 +143,21 @@ public class TransitService {
         LocalDate today = LocalDate.now();
         Map<String, Map<String, String>> cancelledByTrip = loadAllCancelledDates(today);
         List<ScheduledTripEntity> tripEntities = tripRepository.findAllByOrderByDepartureMinuteAscLineIdAsc();
-        Set<String> completedTripIds = new HashSet<>();
+        Map<String, TripStatus> todayStatusByTrip = new LinkedHashMap<>();
         List<ScheduledTripDto> trips = new ArrayList<>(tripEntities.size());
         for (ScheduledTripEntity tripEntity : tripEntities) {
-            if (tripEntity.getStatus() == TripStatus.COMPLETED) {
-                completedTripIds.add(tripEntity.getId());
-            }
-            trips.add(toTripDto(tripEntity, cancelledByTrip.get(tripEntity.getId()), today));
+            ScheduledTripDto tripDto = toTripDto(tripEntity, cancelledByTrip.get(tripEntity.getId()), today);
+            todayStatusByTrip.put(tripDto.id(), tripDto.status());
+            trips.add(tripDto);
         }
 
         List<VehiclePositionDto> vehicles = vehicleRepository.findAll().stream()
                 .map(this::toVehicleDto)
                 .toList();
 
-        List<ServiceAlertDto> alerts = alertRepository
-                .findByExpiresAtMillisGreaterThanOrderByCreatedAtMillisDesc(now).stream()
-                .filter(alert -> alert.getTripId() == null || !completedTripIds.contains(alert.getTripId()))
-                .map(this::toAlertDto)
-                .toList();
+        List<ServiceAlertDto> alerts = filterActiveAlerts(
+                alertRepository.findByExpiresAtMillisGreaterThanOrderByCreatedAtMillisDesc(now),
+                todayStatusByTrip);
 
         List<CrowdingReportDto> reports = crowdingReportRepository.findAllByOrderByCreatedAtMillisAsc().stream()
                 .map(this::toCrowdingReportDto)
@@ -176,17 +173,16 @@ public class TransitService {
 
     @Transactional(readOnly = true)
     public List<ServiceAlertDto> getActiveAlerts() {
-        Set<String> completedTripIds = new HashSet<>();
+        LocalDate today = LocalDate.now();
+        Map<String, Map<String, String>> cancelledByTrip = loadAllCancelledDates(today);
+        Map<String, TripStatus> todayStatusByTrip = new LinkedHashMap<>();
         for (ScheduledTripEntity trip : tripRepository.findAll()) {
-            if (trip.getStatus() == TripStatus.COMPLETED) {
-                completedTripIds.add(trip.getId());
-            }
+            ScheduledTripDto dto = toTripDto(trip, cancelledByTrip.get(trip.getId()), today);
+            todayStatusByTrip.put(dto.id(), dto.status());
         }
-        return alertRepository.findByExpiresAtMillisGreaterThanOrderByCreatedAtMillisDesc(System.currentTimeMillis())
-                .stream()
-                .filter(alert -> alert.getTripId() == null || !completedTripIds.contains(alert.getTripId()))
-                .map(this::toAlertDto)
-                .toList();
+        return filterActiveAlerts(
+                alertRepository.findByExpiresAtMillisGreaterThanOrderByCreatedAtMillisDesc(System.currentTimeMillis()),
+                todayStatusByTrip);
     }
 
     @Transactional(readOnly = true)
@@ -370,6 +366,9 @@ public class TransitService {
                 vehicleRepository.deleteById(tripId);
             }
 
+            // La cancellazione sostituisce tutti gli avvisi precedenti sulla corsa (ritardi, traffico, deviazioni).
+            alertRepository.deleteByTripId(tripId);
+
             String alertMessage = "Corsa " + formatMinute(trip.getDepartureMinute()) + " cancellata: " + reason;
             ServiceAlertEntity alert = new ServiceAlertEntity(
                     "cancel-" + tripId + "-" + UUID.randomUUID().toString().substring(0, 8),
@@ -497,11 +496,16 @@ public class TransitService {
         if (!lineRepository.existsById(req.lineId())) {
             throw new ResourceNotFoundException("Linea non trovata: " + req.lineId());
         }
+        LocalDate today = LocalDate.now();
         String tripId = (req.tripId() == null || req.tripId().trim().isEmpty()) ? null : req.tripId().trim();
+        ScheduledTripEntity specificTrip = null;
         if (tripId != null) {
-            ScheduledTripEntity trip = requireTrip(tripId);
-            if (!trip.getLineId().equals(req.lineId())) {
+            specificTrip = requireTrip(tripId);
+            if (!specificTrip.getLineId().equals(req.lineId())) {
                 throw new IllegalArgumentException("La corsa " + tripId + " non appartiene alla linea " + req.lineId());
+            }
+            if (isCancelledToday(specificTrip, today) || specificTrip.getStatus() == TripStatus.COMPLETED) {
+                throw new TripStateConflictException("Impossibile inviare avvisi per una corsa conclusa o cancellata: " + tripId);
             }
         }
 
@@ -513,6 +517,15 @@ public class TransitService {
                             tripId, 0, trimmedMessage, now);
             if (existing.isPresent()) {
                 return toAlertDto(existing.get());
+            }
+        }
+
+        if (req.delayMinutes() > 0) {
+            // Mantiene solo l'ultimo avviso di ritardo per la corsa (o per la linea se globale).
+            if (tripId != null) {
+                alertRepository.deleteByTripIdAndDelayMinutesGreaterThan(tripId, 0);
+            } else {
+                alertRepository.deleteByLineIdAndTripIdIsNullAndDelayMinutesGreaterThan(req.lineId(), 0);
             }
         }
 
@@ -529,13 +542,12 @@ public class TransitService {
         List<ScheduledTripDto> updatedTrips = new ArrayList<>();
         List<TripEventDto> emittedEvents = new ArrayList<>();
         // Avviso su corsa specifica oppure su tutte le corse in movimento della stessa linea
-        List<ScheduledTripEntity> targets = tripId != null
-                ? List.of(requireTrip(tripId))
+        List<ScheduledTripEntity> targets = specificTrip != null
+                ? List.of(specificTrip)
                 : tripRepository.findByLineIdOrderByDepartureMinuteAsc(req.lineId()).stream()
                 .filter(t -> t.getStatus() == TripStatus.ACTIVE || t.getStatus() == TripStatus.DELAYED)
                 .toList();
 
-        LocalDate today = LocalDate.now();
         if (req.delayMinutes() > 0) {
             for (ScheduledTripEntity target : targets) {
                 if (isCancelledToday(target, today) || target.getStatus() == TripStatus.COMPLETED) {
@@ -776,6 +788,58 @@ public class TransitService {
                 entity.getLongitude(),
                 (float) entity.getBearing(),
                 entity.getTimestampMillis());
+    }
+
+    private List<ServiceAlertDto> filterActiveAlerts(
+            List<ServiceAlertEntity> rawAlerts,
+            Map<String, TripStatus> todayStatusByTrip) {
+        Set<String> seenDelayScopes = new HashSet<>();
+        Set<String> seenCancelledScopes = new HashSet<>();
+        Set<String> seenNonDelayKeys = new HashSet<>();
+        List<ServiceAlertDto> result = new ArrayList<>(rawAlerts.size());
+
+        for (ServiceAlertEntity alert : rawAlerts) {
+            String tripId = alert.getTripId();
+            boolean cancellation = alert.getId() != null && alert.getId().startsWith("cancel-");
+            if (tripId != null) {
+                TripStatus status = todayStatusByTrip.get(tripId);
+                if (status != null) {
+                    if (cancellation) {
+                        if (status != TripStatus.CANCELLED) {
+                            continue;
+                        }
+                    } else if (status != TripStatus.ACTIVE && status != TripStatus.DELAYED) {
+                        continue;
+                    }
+                }
+            }
+
+            if (cancellation) {
+                String scope = tripId != null ? "trip:" + tripId : "line:" + alert.getLineId();
+                if (!seenCancelledScopes.add(scope)) {
+                    continue;
+                }
+                result.add(toAlertDto(alert));
+                continue;
+            }
+
+            if (alert.getDelayMinutes() > 0) {
+                String delayScope = tripId != null ? "trip:" + tripId : "line:" + alert.getLineId();
+                if (!seenDelayScopes.add(delayScope)) {
+                    continue;
+                }
+                result.add(toAlertDto(alert));
+                continue;
+            }
+
+            String nonDelayKey = (tripId != null ? "trip:" + tripId : "line:" + alert.getLineId())
+                    + "|" + alert.getMessage().toLowerCase();
+            if (!seenNonDelayKeys.add(nonDelayKey)) {
+                continue;
+            }
+            result.add(toAlertDto(alert));
+        }
+        return result;
     }
 
     private ServiceAlertDto toAlertDto(ServiceAlertEntity entity) {

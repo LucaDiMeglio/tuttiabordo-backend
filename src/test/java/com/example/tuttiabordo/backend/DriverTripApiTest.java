@@ -1,5 +1,8 @@
 package com.example.tuttiabordo.backend;
 
+import static org.hamcrest.Matchers.contains;
+import static org.hamcrest.Matchers.hasSize;
+import static org.hamcrest.Matchers.startsWith;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put;
@@ -220,5 +223,49 @@ class DriverTripApiTest {
         mvc.perform(get("/api/v1/transit/alerts"))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$[?(@.tripId == '" + todayTrip + "')]").isEmpty());
+    }
+
+    @Test
+    void newerDelayReplacesOlderDelayAndCancellationReplacesPriorAlerts() throws Exception {
+        String auth = bearer("autista");
+        String trip = "17A-0920";
+
+        mvc.perform(post("/api/v1/driver/trips/" + trip + "/start")
+                        .header(HttpHeaders.AUTHORIZATION, auth))
+                .andExpect(status().isOk());
+
+        mvc.perform(post("/api/v1/driver/alerts")
+                        .header(HttpHeaders.AUTHORIZATION, auth)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"lineId\":\"17A\",\"tripId\":\"" + trip
+                                + "\",\"message\":\"Traffico intenso (+10 min)\",\"delayMinutes\":10}"))
+                .andExpect(status().isCreated());
+
+        mvc.perform(post("/api/v1/driver/alerts")
+                        .header(HttpHeaders.AUTHORIZATION, auth)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"lineId\":\"17A\",\"tripId\":\"" + trip
+                                + "\",\"message\":\"Ritardo accumulato (+20 min)\",\"delayMinutes\":20}"))
+                .andExpect(status().isCreated());
+
+        // Deve rimanere solo l'ultimo avviso di ritardo (+20 min)
+        mvc.perform(get("/api/v1/transit/alerts"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$[?(@.tripId == '" + trip + "')]", hasSize(1)))
+                .andExpect(jsonPath("$[?(@.tripId == '" + trip + "')].delayMinutes", contains(20)));
+
+        // Cancellando la corsa in ritardo deve restare solo l'avviso di cancellazione
+        mvc.perform(post("/api/v1/driver/trips/" + trip + "/cancel")
+                        .header(HttpHeaders.AUTHORIZATION, auth)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"reason\":\"Guasto meccanico\"}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("CANCELLED"));
+
+        mvc.perform(get("/api/v1/transit/alerts"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$[?(@.tripId == '" + trip + "')]", hasSize(1)))
+                .andExpect(jsonPath("$[?(@.tripId == '" + trip + "')].id", contains(startsWith("cancel-"))))
+                .andExpect(jsonPath("$[?(@.tripId == '" + trip + "')].delayMinutes", contains(0)));
     }
 }
